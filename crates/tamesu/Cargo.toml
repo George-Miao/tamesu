@@ -1,0 +1,22 @@
+[package]
+name = "tamesu"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+base64.workspace = true
+bytes.workspace = true
+clap.workspace = true
+compio = { workspace = true, features = ["ws"] }
+directories.workspace = true
+futures-util.workspace = true
+http.workspace = true
+rand.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+snafu.workspace = true
+tamesu_core.workspace = true
+tempfile.workspace = true
+url.workspace = true

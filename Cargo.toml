@@ -1,0 +1,43 @@
+[workspace]
+members = ["crates/tamesu", "crates/tamesu_core", "crates/tamesu_server"]
+resolver = "3"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace.dependencies]
+async-channel = "2"
+axum = { version = "0.8", default-features = false, features = ["http1"] }
+base64 = "0.22"
+bytes = "1"
+clap = { version = "4", features = ["derive", "env"] }
+compio = { version = "0.19.2", features = ["macros", "net", "polling", "time"] }
+cyper-axum = { version = "0.9", features = ["ws"] }
+directories = "6"
+figment = { version = "0.10", features = ["env", "json", "toml", "yaml"] }
+futures-channel = "0.3"
+futures-util = "0.3"
+http = "1"
+http-body-util = "0.1"
+http-serde = "2"
+hyper = { version = "1", features = ["http1"] }
+openidconnect = { version = "4", default-features = false }
+postcard = { version = "1", default-features = false, features = ["use-std"] }
+rand = "0.9"
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "tls12"] }
+rustls-native-certs = "0.8"
+send_wrapper = { version = "0.6", features = ["futures"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+smol-hyper = { version = "0.1", default-features = false }
+snafu = "0.9"
+tamesu_core = { path = "crates/tamesu_core" }
+tempfile = "3"
+url = "2"
+
+[profile.release]
+strip = true
+lto = "thin"

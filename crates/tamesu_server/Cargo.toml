@@ -1,0 +1,30 @@
+[package]
+name = "tamesu_server"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+async-channel.workspace = true
+axum.workspace = true
+base64.workspace = true
+bytes.workspace = true
+clap.workspace = true
+compio.workspace = true
+cyper-axum.workspace = true
+futures-channel.workspace = true
+futures-util.workspace = true
+http.workspace = true
+http-body-util.workspace = true
+openidconnect.workspace = true
+rand.workspace = true
+send_wrapper.workspace = true
+serde = { workspace = true, features = ["rc"] }
+serde_json.workspace = true
+sha2.workspace = true
+snafu.workspace = true
+tamesu_core.workspace = true
+url.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
