@@ -46,7 +46,8 @@ docker logs tamesu
 
 You can expose the relay port directly through your own TLS listener and skip to step 4. For example, use `stunnel` on the Docker host to accept TLS on port 443 with your certificate and forward traffic to `127.0.0.1:8080`. Here're three possible setups:
 
-#### Cloudflare Tunnel
+<details>
+<summary>Cloudflare Tunnel</summary>
 
 1. In the [Cloudflare dashboard](https://dash.cloudflare.com/?to=/:account/tunnels), open **Networking > Tunnels** and select **Create a tunnel**.
 2. Name the tunnel `tamesu`. Select the server's operating system. Run the installation command on the Docker host, not in the relay container. Keep the tunnel token private.
@@ -55,7 +56,10 @@ You can expose the relay port directly through your own TLS listener and skip to
 
 Use one route for the whole hostname. Do not put a Cloudflare Access sign-in page in front of it. The CLI needs a WebSocket connection at `/connect`, and visitors need direct access to the public URLs. Set a Cloudflare cache rule to bypass the cache for this hostname so old responses do not remain available after a tunnel closes.
 
-#### Caddy
+</details>
+
+<details>
+<summary>Caddy</summary>
 
 Point the DNS record for `relay.example.com` at the server. Allow inbound TCP traffic on ports 80 and 443. Keep port 8080 private.
 
@@ -81,7 +85,10 @@ sudo caddy validate --config /etc/caddy/Caddyfile
 sudo systemctl reload caddy
 ```
 
-#### NGINX
+</details>
+
+<details>
+<summary>NGINX</summary>
 
 Point the DNS record for `relay.example.com` at the server. Allow inbound TCP traffic on ports 80 and 443. Keep port 8080 private.
 
@@ -123,6 +130,8 @@ sudo nginx -t
 sudo systemctl reload nginx
 ```
 
+</details>
+
 ### 4. Check the relay
 
 Open `https://relay.example.com/` and sign in, then use the CLI to share a service. If the dashboard works but the CLI cannot connect, check that the proxy allows WebSocket upgrades at `/connect`. Do not remove the tunnel ID from the path. The relay does that.
@@ -133,7 +142,25 @@ Choose one setup. Run the commands from the repository root. You do not need Doc
 
 ### Option 1: With Nix
 
-Install Nix and enable `nix-command` and `flakes`. Enter the development shell:
+Install Nix and enable `nix-command` and `flakes`.
+
+<details>
+<summary>Optional: Use the Cachix binary cache</summary>
+
+Nix can download the CLI and server from Cachix instead of compiling them locally. If you trust the Tamesu cache, add these lines to `~/.config/nix/nix.conf`:
+
+```ini
+extra-substituters = https://tamesu.cachix.org
+extra-trusted-public-keys = tamesu.cachix.org-1:4IOfeuqbrbZWW5ZS1BpgVAMI8+sB2CjhlBCpQ4/xlLQ=
+```
+
+On a multi-user installation, ask the administrator to add these settings to the system Nix configuration and restart the Nix daemon.
+
+Run `nix build .#tamesu .#tamesu_server` to build both packages. Nix builds any missing packages locally.
+
+</details>
+
+#### Enter the development shell
 
 ```sh
 nix develop
