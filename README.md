@@ -6,6 +6,54 @@ The name Tamesu comes from the Japanese verb 試す (_tamesu_), which means "to 
 
 Tamesu gives a local HTTP service a public URL with a relay server & CLI. Each developer runs the CLI next to the service they want to share and OpenID Connect (OIDC) controls who can create tunnels and sign in to the dashboard.
 
+## Installation
+
+Install the CLI on the computer that runs your local service. If you use an existing relay, you do not need to install the server.
+
+### With Nix
+
+Enable `nix-command` and `flakes`. If you want to use Cachix, configure it before you install Tamesu.
+
+<details>
+<summary>Optional: Use the Cachix binary cache</summary>
+
+Nix can download the CLI and server from Cachix instead of compiling them locally. If you trust the Tamesu cache, add these lines to `~/.config/nix/nix.conf`:
+
+```ini
+extra-substituters = https://tamesu.cachix.org
+extra-trusted-public-keys = tamesu.cachix.org-1:4IOfeuqbrbZWW5ZS1BpgVAMI8+sB2CjhlBCpQ4/xlLQ=
+```
+
+On a multi-user installation, ask the administrator to add these settings to the system Nix configuration and restart the Nix daemon. Nix builds any missing packages locally.
+
+</details>
+
+Install the CLI:
+
+```sh
+nix profile install github:George-Miao/tamesu#tamesu
+```
+
+To host the relay without Docker, install the server on the relay host:
+
+```sh
+nix profile install github:George-Miao/tamesu#tamesu_server
+```
+
+### Without Nix
+
+Install [Rust and Cargo](https://rustup.rs/). The TLS library also needs a C compiler and build tools. On Debian or Ubuntu, run:
+
+```sh
+sudo apt-get install build-essential cmake pkg-config
+```
+
+Then install the CLI:
+
+```sh
+cargo install --locked --git https://github.com/George-Miao/tamesu tamesu
+```
+
 ## Set up the relay
 
 Install Docker on a Linux host. Replace `relay.example.com` with your hostname in all steps.
@@ -142,25 +190,7 @@ Choose one setup. Run the commands from the repository root. You do not need Doc
 
 ### Option 1: With Nix
 
-Install Nix and enable `nix-command` and `flakes`.
-
-<details>
-<summary>Optional: Use the Cachix binary cache</summary>
-
-Nix can download the CLI and server from Cachix instead of compiling them locally. If you trust the Tamesu cache, add these lines to `~/.config/nix/nix.conf`:
-
-```ini
-extra-substituters = https://tamesu.cachix.org
-extra-trusted-public-keys = tamesu.cachix.org-1:4IOfeuqbrbZWW5ZS1BpgVAMI8+sB2CjhlBCpQ4/xlLQ=
-```
-
-On a multi-user installation, ask the administrator to add these settings to the system Nix configuration and restart the Nix daemon.
-
-Run `nix build .#tamesu .#tamesu_server` to build both packages. Nix builds any missing packages locally.
-
-</details>
-
-#### Enter the development shell
+Install Nix and enable `nix-command` and `flakes`. Enter the development shell:
 
 ```sh
 nix develop
@@ -170,7 +200,7 @@ The shell includes Rust nightly, Cargo, rustfmt, Clippy, rust-analyzer and the n
 
 ### Option 2: Without Nix
 
-Install [rustup](https://rustup.rs/), then select Rust nightly. The project uses nightly settings for rustfmt.
+Install rustup and the [native build tools](#without-nix), then select Rust nightly. The project uses nightly settings for rustfmt.
 
 ```sh
 rustup toolchain install nightly --profile minimal --component rustfmt,clippy
@@ -212,7 +242,7 @@ Open `http://127.0.0.1:8080/` to sign in to the dashboard. Leave the relay runni
 Sign in with `tamesu login <URL>`. For a local relay, run:
 
 ```sh
-cargo run --locked -p tamesu -- login http://127.0.0.1:8080
+tamesu login http://127.0.0.1:8080
 ```
 
 For a public relay, use `https://relay.example.com` instead. The CLI remembers the last successful login. To share through another saved relay, use `tamesu share --relay <URL>`, `TAMESU_RELAY` or the `relay` configuration field.
@@ -224,10 +254,10 @@ If the CLI runs on a different computer, such as over SSH, use `tamesu login <UR
 Start your service, then run:
 
 ```sh
-cargo run --locked -p tamesu -- share http://127.0.0.1:3000
+tamesu share http://127.0.0.1:3000
 ```
 
-To build a standalone CLI with Nix, run `nix build .#tamesu`. Use `./result/bin/tamesu` in place of `cargo run --locked -p tamesu --`.
+To run the CLI from a checkout without installing it, replace `tamesu` with `cargo run --locked -p tamesu --`.
 
 Keep the command running. It prints a URL such as `https://relay.example.com/Ab3dEf12/`. A `POST` to `https://relay.example.com/Ab3dEf12/hooks/build?run=42` reaches `http://127.0.0.1:3000/hooks/build?run=42`. The visitor cannot change the target host or port. Press Ctrl+C to close the tunnel.
 
