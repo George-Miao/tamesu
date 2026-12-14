@@ -243,10 +243,10 @@
       <div class="hint">
         <div>
           <strong>No active tunnels</strong>
-          <p>Set <code>TAMESU_RELAY</code> to <code id="origin"></code>, then run:</p>
+          <p>Sign in to this relay, then share your service:</p>
         </div>
         <div>
-          <code>tamesu login</code>
+          <code id="login"></code>
           <code>tamesu share http://127.0.0.1:3000</code>
         </div>
       </div>
@@ -282,7 +282,7 @@
       rings.append(ring);
     }
 
-    byId('origin').textContent = location.origin;
+    byId('login').textContent = `tamesu login ${location.origin}`;
     const count = new Intl.NumberFormat('en');
     const day = new Intl.DateTimeFormat('en', { month: 'short', day: 'numeric' });
     const clock = new Intl.DateTimeFormat('en-GB', { timeStyle: 'medium' });

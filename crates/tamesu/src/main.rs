@@ -32,12 +32,12 @@ enum Error {
     #[snafu(display("Cannot connect to the relay"))]
     Connect { source: TransportError },
 
-    #[snafu(display("Invalid credential. Run tamesu login"))]
+    #[snafu(display("Invalid credential. Run tamesu login <URL>"))]
     Credential {
         source: http::header::InvalidHeaderValue,
     },
 
-    #[snafu(display("Run tamesu login to get a new credential"))]
+    #[snafu(display("Run tamesu login <URL> to get a new credential"))]
     Unauthorized,
 
     #[snafu(display("Relay WebSocket failed"), context(false))]

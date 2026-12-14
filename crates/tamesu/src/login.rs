@@ -18,7 +18,16 @@ pub(super) enum Error {
     #[snafu(display("Cannot find the configuration directory"))]
     NoDirectory,
 
-    #[snafu(display("Cannot read the credential. Run tamesu login for this relay"))]
+    #[snafu(display("Cannot reach the relay"))]
+    Probe { source: TransportError },
+
+    #[snafu(display("Unexpected relay response ({status})"))]
+    Unexpected { status: http::StatusCode },
+
+    #[snafu(display("Cannot read the saved relay. Run tamesu login <URL>"))]
+    Relay { source: io::Error },
+
+    #[snafu(display("Cannot read the credential. Run tamesu login <URL> for this relay"))]
     Read { source: io::Error },
 
     #[snafu(display("Cannot write the login prompt"))]
@@ -36,7 +45,7 @@ pub(super) enum Error {
     #[snafu(display("Cannot exchange the login code"))]
     Exchange { source: TransportError },
 
-    #[snafu(display("Login failed ({status}). Start again with tamesu login"))]
+    #[snafu(display("Login failed ({status}). Start again with tamesu login <URL>"))]
     Denied { status: http::StatusCode },
 
     #[snafu(display("Cannot store the credential in {}", dir.display()))]
@@ -46,17 +55,35 @@ pub(super) enum Error {
     Persist { source: tempfile::PersistError },
 }
 
-fn path(relay: &Url) -> Result<PathBuf, Error> {
+fn directory() -> Result<PathBuf, Error> {
     let dirs = ProjectDirs::from("", "", "tamesu").context(NoDirectorySnafu)?;
-    let name = URL_SAFE_NO_PAD.encode(Sha256::digest(relay.as_str()));
-    Ok(dirs.config_dir().join(name))
+    Ok(dirs.config_dir().to_owned())
+}
+
+fn credential(relay: &Url) -> String {
+    URL_SAFE_NO_PAD.encode(Sha256::digest(relay.as_str()))
+}
+
+pub(super) fn last_relay() -> Result<String, Error> {
+    fs::read_to_string(directory()?.join("relay")).context(RelaySnafu)
 }
 
 pub(super) fn load(relay: &Url) -> Result<String, Error> {
-    fs::read_to_string(path(relay)?).context(ReadSnafu)
+    fs::read_to_string(directory()?.join(credential(relay))).context(ReadSnafu)
 }
 
 pub(super) async fn run(relay: &Url) -> Result<(), Error> {
+    // The dashboard rejects anonymous stats requests without starting an OIDC
+    // session.
+    let probe = Request::get(format!("{relay}stats"))
+        .body(Vec::new())
+        .context(RequestSnafu)?;
+    let status = fetch(probe).await.context(ProbeSnafu)?.status();
+    ensure!(
+        status == http::StatusCode::UNAUTHORIZED,
+        UnexpectedSnafu { status }
+    );
+
     let verifier = URL_SAFE_NO_PAD.encode(rand::random::<[u8; 32]>());
     let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(&verifier));
     println!("Open this URL in your browser:\n{relay}auth/login?challenge={challenge}");
@@ -78,15 +105,17 @@ pub(super) async fn run(relay: &Url) -> Result<(), Error> {
             status: response.status()
         }
     );
-    let path = path(relay)?;
-    let dir = path
-        .parent()
-        .expect("The credential path includes a file name");
+    let dir = directory()?;
+    let dir = dir.as_path();
     fs::create_dir_all(dir).context(StoreSnafu { dir })?;
-    let mut file = NamedTempFile::new_in(dir).context(StoreSnafu { dir })?;
-    file.write_all(response.body())
-        .context(StoreSnafu { dir })?;
-    file.persist(path).context(PersistSnafu)?;
+    for (path, value) in [
+        (dir.join(credential(relay)), response.body().as_slice()),
+        (dir.join("relay"), relay.as_str().as_bytes()),
+    ] {
+        let mut file = NamedTempFile::new_in(dir).context(StoreSnafu { dir })?;
+        file.write_all(value).context(StoreSnafu { dir })?;
+        file.persist(path).context(PersistSnafu)?;
+    }
     println!("Signed in to {relay}");
     Ok(())
 }

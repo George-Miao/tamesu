@@ -14,10 +14,6 @@ struct Options {
     #[arg(long, global = true, env = "TAMESU_CONFIG")]
     config: Option<PathBuf>,
 
-    /// Relay origin (TAMESU_RELAY). Default: http://127.0.0.1:8080.
-    #[arg(long, global = true)]
-    relay: Option<String>,
-
     #[command(subcommand)]
     command: Action,
 }
@@ -25,10 +21,16 @@ struct Options {
 #[derive(Subcommand)]
 enum Action {
     /// Sign in to the relay with OpenID Connect.
-    Login,
+    Login { url: String },
 
     /// Open a public tunnel to a fixed origin (TAMESU_TARGET).
-    Share { target: Option<String> },
+    Share {
+        target: Option<String>,
+
+        /// Override the last relay used to sign in.
+        #[arg(long)]
+        relay: Option<String>,
+    },
 }
 
 #[derive(Deserialize)]
@@ -48,6 +50,9 @@ pub(super) enum Error {
     #[snafu(transparent)]
     Settings { source: config::Error },
 
+    #[snafu(transparent)]
+    SavedRelay { source: crate::login::Error },
+
     #[snafu(display("Specify a target URL with tamesu share, TAMESU_TARGET or the target field"))]
     MissingTarget,
 
@@ -57,22 +62,26 @@ pub(super) enum Error {
 
 pub(super) fn load() -> Result<Command, Error> {
     let args = Options::parse();
-    let (share, target) = match args.command {
-        Action::Login => (false, None),
-        Action::Share { target } => (true, target),
+    let (relay, target) = match args.command {
+        Action::Login { url } => {
+            return Ok(Command::Login {
+                relay: config::relay(&url)?,
+            });
+        }
+        Action::Share { relay, target } => (relay, target),
     };
     let settings: Config = config::load(
         args.config.as_deref(),
         [
-            ("relay", "TAMESU_RELAY", args.relay),
+            ("relay", "TAMESU_RELAY", relay),
             ("target", "TAMESU_TARGET", target),
         ],
     )?;
-    let relay = config::relay(settings.relay.as_deref().unwrap_or("http://127.0.0.1:8080"))?;
-    if !share {
-        return Ok(Command::Login { relay });
-    }
     let target = settings.target.as_deref().context(MissingTargetSnafu)?;
     let target = origin(target).context(TargetSnafu)?;
+    let relay = match settings.relay {
+        Some(url) => config::relay(&url)?,
+        None => config::relay(&crate::login::last_relay()?)?,
+    };
     Ok(Command::Share { relay, target })
 }

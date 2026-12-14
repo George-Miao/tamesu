@@ -91,7 +91,7 @@ async fn connect(State(app): State<App>, req: Request) -> Response {
     let (mut parts, _) = req.into_parts();
     let upgrade = WebSocketUpgrade::from_request_parts(&mut parts, &()).await;
     let Some(subject) = app.auth.authorized(&parts.headers) else {
-        return text(StatusCode::UNAUTHORIZED, "Sign in with tamesu login").into_response();
+        return text(StatusCode::UNAUTHORIZED, "Sign in with tamesu login <URL>").into_response();
     };
     let Ok(upgrade) = upgrade else {
         return text(StatusCode::BAD_REQUEST, "Expected a WebSocket upgrade").into_response();
