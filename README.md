@@ -6,12 +6,12 @@ Tamesu gives a local HTTP service a public URL. Run one relay on a server. Each 
 
 ## Set up the relay
 
-This example uses Docker and Cloudflare Tunnel on the same Linux host. Install Docker and add your domain to Cloudflare first. Replace `try.miao.dev` with your hostname in all steps.
+This example uses Docker and Cloudflare Tunnel on the same Linux host. Install Docker and add your domain to Cloudflare first. Replace `relay.example.com` with your hostname in all steps.
 
 ### 1. Set up OIDC
 
 1. In your identity provider, create a **confidential web application**. Use the authorization code flow with PKCE (S256) and the `openid` scope.
-2. Register `https://try.miao.dev/auth/callback` as the redirect URI. The CLI and dashboard use the same URI.
+2. Register `https://relay.example.com/auth/callback` as the redirect URI. The CLI and dashboard use the same URI.
 3. Copy the issuer URL, client ID and client secret. Use the exact issuer URL, not the discovery document URL.
 4. Find the subject ID (`sub`) for each user who can publish a tunnel. This value can differ from the user's name or email address.
 
@@ -47,8 +47,8 @@ Look for `Listening on` in the logs. Docker only exposes port 8080 to the host. 
 1. In the [Cloudflare dashboard](https://dash.cloudflare.com/?to=/:account/tunnels), open **Networking > Tunnels** and select **Create a tunnel**.
 2. Name the tunnel `tamesu`. Select the server's operating system. Run the installation command on the Docker host, not in the relay container. Keep the tunnel token private.
 3. When `cloudflared` connects, select **Routes > Add route > Published application**.
-4. Set the hostname to `try.miao.dev`. Leave the path empty. Set the service URL to `http://127.0.0.1:8080` and save the route.
-5. Open `https://try.miao.dev/` and sign in. The dashboard shows only your tunnels, history and views.
+4. Set the hostname to `relay.example.com`. Leave the path empty. Set the service URL to `http://127.0.0.1:8080` and save the route.
+5. Open `https://relay.example.com/` and sign in. The dashboard shows only your tunnels, history and views.
 
 Use one route for the whole hostname. Do not put a Cloudflare Access sign-in page in front of it. The CLI needs a WebSocket connection at `/connect`, and visitors need direct access to the public URLs. Set a Cloudflare cache rule to bypass the cache for this hostname so old responses do not remain available after a tunnel closes.
 
@@ -60,7 +60,7 @@ On the developer's computer, install Nix with flakes enabled. From a checkout of
 
 ```sh
 nix build .#tamesu
-export TAMESU_RELAY=https://try.miao.dev
+export TAMESU_RELAY=https://relay.example.com
 ./result/bin/tamesu login
 ```
 
@@ -70,7 +70,7 @@ Open the link from the CLI, sign in and paste the one-time code into the termina
 ./result/bin/tamesu share http://127.0.0.1:3000
 ```
 
-Keep the command running. It prints a URL such as `https://try.miao.dev/Ab3dEf12/`. A `POST` to `https://try.miao.dev/Ab3dEf12/hooks/build?run=42` reaches `http://127.0.0.1:3000/hooks/build?run=42`. The visitor cannot change the target host or port. Press Ctrl+C to close the tunnel.
+Keep the command running. It prints a URL such as `https://relay.example.com/Ab3dEf12/`. A `POST` to `https://relay.example.com/Ab3dEf12/hooks/build?run=42` reaches `http://127.0.0.1:3000/hooks/build?run=42`. The visitor cannot change the target host or port. Press Ctrl+C to close the tunnel.
 
 ## Build the image locally
 

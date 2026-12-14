@@ -14,7 +14,7 @@ struct Options {
     #[arg(long, global = true, env = "TAMESU_CONFIG")]
     config: Option<PathBuf>,
 
-    /// Relay origin (TAMESU_RELAY). Default: https://try.miao.dev.
+    /// Relay origin (TAMESU_RELAY). Default: http://127.0.0.1:8080.
     #[arg(long, global = true)]
     relay: Option<String>,
 
@@ -68,7 +68,7 @@ pub(super) fn load() -> Result<Command, Error> {
             ("target", "TAMESU_TARGET", target),
         ],
     )?;
-    let relay = config::relay(settings.relay.as_deref().unwrap_or("https://try.miao.dev"))?;
+    let relay = config::relay(settings.relay.as_deref().unwrap_or("http://127.0.0.1:8080"))?;
     if !share {
         return Ok(Command::Login { relay });
     }
