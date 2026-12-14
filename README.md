@@ -6,7 +6,7 @@ Tamesu gives a local HTTP service a public URL. Run one relay on a server. Each 
 
 ## Set up the relay
 
-This example uses Docker and Cloudflare Tunnel on the same Linux host. Install Docker and add your domain to Cloudflare first. Replace `relay.example.com` with your hostname in all steps.
+Install Docker on a Linux host. Replace `relay.example.com` with your hostname in all steps. You only need a Cloudflare account if you use Cloudflare Tunnel.
 
 ### 1. Set up OIDC
 
@@ -20,7 +20,7 @@ This example uses Docker and Cloudflare Tunnel on the same Linux host. Install D
 On the server, create a private directory outside the repository. Save the following settings in a file named `relay.env` in that directory. Replace the example values with yours.
 
 ```dotenv
-TAMESU_RELAY=https://try.miao.dev
+TAMESU_RELAY=https://relay.example.com
 OIDC_ISSUER=https://login.example.com/realms/team
 OIDC_CLIENT_ID=tamesu
 OIDC_CLIENT_SECRET=replace-with-your-client-secret
@@ -42,33 +42,165 @@ docker logs tamesu
 
 Look for `Listening on` in the logs. Docker only exposes port 8080 to the host. Keep one relay instance running. It stores active tunnels, sign-ins and history in memory. After a restart, sign in again and start new tunnels.
 
-### 3. Connect Cloudflare Tunnel
+### 3. Set up a reverse proxy (optional)
+
+You can expose the relay port directly through your own TLS listener and skip to step 4. For example, use `stunnel` on the Docker host to accept TLS on port 443 with your certificate and forward traffic to `127.0.0.1:8080`. The relay itself serves plain HTTP. Keep port 8080 private.
+
+For public traffic, use a proxy that limits how long a client can take to send HTTP headers. Neither `stunnel` nor the relay sets this timeout. A slow client can keep connections open without sending a complete request.
+
+If you use a reverse proxy, choose Cloudflare Tunnel, Caddy or NGINX. Run it on the Docker host, outside the relay container. Forward all paths to `http://127.0.0.1:8080` without changes.
+
+#### Cloudflare Tunnel
 
 1. In the [Cloudflare dashboard](https://dash.cloudflare.com/?to=/:account/tunnels), open **Networking > Tunnels** and select **Create a tunnel**.
 2. Name the tunnel `tamesu`. Select the server's operating system. Run the installation command on the Docker host, not in the relay container. Keep the tunnel token private.
 3. When `cloudflared` connects, select **Routes > Add route > Published application**.
 4. Set the hostname to `relay.example.com`. Leave the path empty. Set the service URL to `http://127.0.0.1:8080` and save the route.
-5. Open `https://relay.example.com/` and sign in. The dashboard shows only your tunnels, history and views.
 
 Use one route for the whole hostname. Do not put a Cloudflare Access sign-in page in front of it. The CLI needs a WebSocket connection at `/connect`, and visitors need direct access to the public URLs. Set a Cloudflare cache rule to bypass the cache for this hostname so old responses do not remain available after a tunnel closes.
 
-You can use another reverse proxy instead of Cloudflare Tunnel. Serve HTTPS, forward all paths without changes, allow WebSocket upgrades at `/connect` and set a request header timeout.
+#### Caddy
+
+Point the DNS record for `relay.example.com` at the server. Allow inbound TCP traffic on ports 80 and 443. Keep port 8080 private.
+
+Use this `/etc/caddy/Caddyfile`. If you already have a global options block, put `servers` in that block. Caddy gets a TLS certificate automatically and supports WebSocket connections by default.
+```caddyfile
+{
+    servers {
+        timeouts {
+            read_header 10s
+        }
+    }
+}
+relay.example.com {
+    reverse_proxy 127.0.0.1:8080
+}
+```
+Validate the file and reload Caddy:
+```sh
+sudo caddy validate --config /etc/caddy/Caddyfile
+sudo systemctl reload caddy
+```
+
+#### NGINX
+
+Point the DNS record for `relay.example.com` at the server. Allow inbound TCP traffic on ports 80 and 443. Keep port 8080 private.
+
+Get a TLS certificate for your hostname first. Add these blocks inside the `http` section of your NGINX configuration. Change the certificate paths if necessary.
+```nginx
+map $http_upgrade $tamesu_connection {
+    default upgrade;
+    ''      close;
+}
+server {
+    listen 80;
+    server_name relay.example.com;
+    return 308 https://relay.example.com$request_uri;
+}
+server {
+    listen 443 ssl;
+    server_name relay.example.com;
+    ssl_certificate /etc/letsencrypt/live/relay.example.com/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/relay.example.com/privkey.pem;
+    client_header_timeout 10s;
+    client_max_body_size 8m;
+    location / {
+        proxy_pass http://127.0.0.1:8080;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection $tamesu_connection;
+        proxy_read_timeout 5m;
+    }
+}
+```
+Check the configuration and reload NGINX:
+```sh
+sudo nginx -t
+sudo systemctl reload nginx
+```
+
+### 4. Check the relay
+
+Open `https://relay.example.com/` and sign in. The dashboard shows only your tunnels, history and views. Then use the CLI to share a service. If the dashboard works but the CLI cannot connect, check that the proxy allows WebSocket upgrades at `/connect`. Do not remove the tunnel ID from the path. The relay does that.
+
+## Local development
+
+Choose one setup. Run the commands from the repository root. You do not need Docker or Cloudflare to run Tamesu locally.
+
+### Option 1: With Nix
+
+Install Nix and enable `nix-command` and `flakes`. Enter the development shell:
+
+```sh
+nix develop
+```
+
+The shell includes Rust nightly, Cargo, rustfmt, Clippy, rust-analyzer and the native build tools. If you use direnv, run `direnv allow` once instead. It loads the same shell when you enter the directory.
+
+### Option 2: Without Nix
+
+Install a C compiler, Make, CMake and pkg-config. On Debian or Ubuntu, run:
+
+```sh
+sudo apt-get install build-essential cmake pkg-config
+```
+
+Install [rustup](https://rustup.rs/), then select Rust nightly for this terminal. The project uses nightly settings for rustfmt.
+
+```sh
+rustup toolchain install nightly --profile minimal --component rustfmt,clippy
+export RUSTUP_TOOLCHAIN=nightly
+```
+
+### Build and test
+
+These commands work with either setup:
+
+```sh
+cargo build --locked --workspace
+cargo test --locked --workspace
+```
+
+### Run a local relay
+
+If you already have a relay, skip to [Share a local service](#share-a-local-service).
+
+Create a separate development application as described in [Set up OIDC](#1-set-up-oidc). Use `http://127.0.0.1:8080/auth/callback` as its redirect URI. Save these settings in a private file at `$HOME/tamesu-dev.toml`. Replace the example values with your own.
+
+```toml
+[oidc]
+issuer = "https://login.example.com/realms/team"
+client_id = "tamesu-dev"
+client_secret = "replace-with-your-client-secret"
+subjects = ["your-subject-id"]
+```
+
+```sh
+chmod 600 "$HOME/tamesu-dev.toml"
+cargo run --locked -p tamesu_server -- --config "$HOME/tamesu-dev.toml"
+```
+
+Open `http://127.0.0.1:8080/` to sign in to the dashboard. Leave the relay running. Open a second terminal in the repository and enter the same development shell or set `RUSTUP_TOOLCHAIN=nightly` again.
 
 ## Share a local service
 
-On the developer's computer, install Nix with flakes enabled. From a checkout of this repository, run:
+Sign in with `tamesu login <URL>`. For a local relay, run:
 
 ```sh
-nix build .#tamesu
-export TAMESU_RELAY=https://relay.example.com
-./result/bin/tamesu login
+cargo run --locked -p tamesu -- login http://127.0.0.1:8080
 ```
+
+For a public relay, use `https://relay.example.com` instead. The CLI remembers the last successful login. To share through another saved relay, use `tamesu share --relay <URL>`, `TAMESU_RELAY` or the `relay` configuration field.
 
 Open the link from the CLI, sign in and paste the one-time code into the terminal. Start your service, then run:
 
 ```sh
-./result/bin/tamesu share http://127.0.0.1:3000
+cargo run --locked -p tamesu -- share http://127.0.0.1:3000
 ```
+
+To build a standalone CLI with Nix, run `nix build .#tamesu`. Use `./result/bin/tamesu` in place of `cargo run --locked -p tamesu --`.
 
 Keep the command running. It prints a URL such as `https://relay.example.com/Ab3dEf12/`. A `POST` to `https://relay.example.com/Ab3dEf12/hooks/build?run=42` reaches `http://127.0.0.1:3000/hooks/build?run=42`. The visitor cannot change the target host or port. Press Ctrl+C to close the tunnel.
 
