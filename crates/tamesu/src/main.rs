@@ -84,7 +84,7 @@ async fn main() -> Report<Error> {
 
 async fn run() -> Result<(), Error> {
     match config::load()? {
-        Command::Login { relay } => Ok(login::run(&relay).await?),
+        Command::Login { relay, manual } => Ok(login::run(&relay, manual).await?),
         Command::Share { relay, target } => share(&relay, &target).await,
     }
 }

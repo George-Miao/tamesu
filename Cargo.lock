@@ -2959,10 +2959,13 @@ dependencies = [
 name = "tamesu"
 version = "0.1.0"
 dependencies = [
+ "async-channel",
+ "axum",
  "base64 0.22.1",
  "bytes",
  "clap",
  "compio",
+ "cyper-axum",
  "directories",
  "futures-util",
  "http",

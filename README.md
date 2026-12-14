@@ -194,7 +194,11 @@ cargo run --locked -p tamesu -- login http://127.0.0.1:8080
 
 For a public relay, use `https://relay.example.com` instead. The CLI remembers the last successful login. To share through another saved relay, use `tamesu share --relay <URL>`, `TAMESU_RELAY` or the `relay` configuration field.
 
-Open the link from the CLI, sign in and paste the one-time code into the terminal. Start your service, then run:
+Open the link from the CLI in a browser on the same computer and sign in. The browser sends a one-time code to a temporary port on `127.0.0.1`. The CLI closes the port and exchanges the code for a credential. You do not need to register another redirect URI.
+
+If the CLI runs on a different computer, such as over SSH, use `tamesu login <URL> --manual` and paste the code into the terminal.
+
+Start your service, then run:
 
 ```sh
 cargo run --locked -p tamesu -- share http://127.0.0.1:3000

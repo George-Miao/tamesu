@@ -21,7 +21,13 @@ struct Options {
 #[derive(Subcommand)]
 enum Action {
     /// Sign in to the relay with OpenID Connect.
-    Login { url: String },
+    Login {
+        url: String,
+
+        /// Paste the login code when the browser runs on another computer.
+        #[arg(long)]
+        manual: bool,
+    },
 
     /// Open a public tunnel to a fixed origin (TAMESU_TARGET).
     Share {
@@ -41,7 +47,7 @@ struct Config {
 }
 
 pub(super) enum Command {
-    Login { relay: Url },
+    Login { relay: Url, manual: bool },
     Share { relay: Url, target: Url },
 }
 
@@ -63,9 +69,10 @@ pub(super) enum Error {
 pub(super) fn load() -> Result<Command, Error> {
     let args = Options::parse();
     let (relay, target) = match args.command {
-        Action::Login { url } => {
+        Action::Login { url, manual } => {
             return Ok(Command::Login {
                 relay: config::relay(&url)?,
+                manual,
             });
         }
         Action::Share { relay, target } => (relay, target),

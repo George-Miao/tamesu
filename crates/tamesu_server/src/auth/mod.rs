@@ -95,8 +95,13 @@ struct Login {
 }
 
 enum Flow {
-    Cli(Key),
+    Cli(Publisher),
     Dashboard(Key),
+}
+
+struct Publisher {
+    challenge: Key,
+    port: Option<u16>,
 }
 
 struct Grant {
@@ -199,9 +204,12 @@ impl Auth {
     pub(super) async fn handle(&self, req: Request) -> Reply {
         let query = req.uri().query().unwrap_or_default();
         match (req.method(), req.uri().path()) {
-            (&Method::GET, "/auth/login") => match challenge(query) {
-                Some(key) => self.start(Flow::Cli(key)),
-                None => text(StatusCode::BAD_REQUEST, "Invalid login challenge"),
+            (&Method::GET, "/auth/login") => match Publisher::parse(query) {
+                Some(publisher) => self.start(Flow::Cli(publisher)),
+                None => text(
+                    StatusCode::BAD_REQUEST,
+                    "Invalid login challenge or callback port",
+                ),
             },
             (&Method::GET, "/auth/dashboard") => {
                 let binding = secret();
@@ -311,10 +319,15 @@ impl Auth {
         }
         let subject = Rc::from(subject);
         match login.flow {
-            Flow::Cli(challenge) => match self.grants.issue(Grant { challenge, subject }) {
-                Some(code) => text(StatusCode::OK, code),
-                None => busy(),
-            },
+            Flow::Cli(publisher) => {
+                let Some(code) = self.grants.issue(Grant {
+                    challenge: publisher.challenge,
+                    subject,
+                }) else {
+                    return busy();
+                };
+                publisher.complete(code)
+            }
             Flow::Dashboard(_) => {
                 let Some(id) = self.sessions.issue(subject) else {
                     return busy();
@@ -428,17 +441,48 @@ fn valid_subject(id: &str) -> bool {
     !id.trim().is_empty() && id.len() <= 255 && id.is_ascii()
 }
 
-fn challenge(query: &str) -> Option<Key> {
-    let mut params = form_urlencoded::parse(query.as_bytes());
-    let (name, value) = params.next()?;
-    if name != "challenge" || params.next().is_some() {
-        return None;
+impl Publisher {
+    fn parse(query: &str) -> Option<Self> {
+        let mut challenge = None;
+        let mut port = None;
+        for (name, value) in form_urlencoded::parse(query.as_bytes()) {
+            match name.as_ref() {
+                "challenge" if challenge.is_none() => {
+                    let mut key = [0; 32];
+                    let size = URL_SAFE_NO_PAD
+                        .decode_slice(value.as_bytes(), &mut key)
+                        .ok()?;
+                    if size != key.len() {
+                        return None;
+                    }
+                    challenge = Some(key);
+                }
+                "port" if port.is_none() => {
+                    let number = value.parse::<u16>().ok()?;
+                    if number < 1024 {
+                        return None;
+                    }
+                    port = Some(number);
+                }
+                _ => return None,
+            }
+        }
+        Some(Self {
+            challenge: challenge?,
+            port,
+        })
     }
-    let mut key = [0; 32];
-    let size = URL_SAFE_NO_PAD
-        .decode_slice(value.as_bytes(), &mut key)
-        .ok()?;
-    (size == key.len()).then_some(key)
+
+    fn complete(self, code: String) -> Reply {
+        let Some(port) = self.port else {
+            return text(StatusCode::OK, code);
+        };
+        // Only the port comes from the client. Never accept a redirect URL.
+        let challenge = URL_SAFE_NO_PAD.encode(self.challenge);
+        redirect(&format!(
+            "http://127.0.0.1:{port}/callback/{challenge}?code={code}"
+        ))
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -478,11 +522,12 @@ impl Cookie {
     }
 }
 
-fn redirect(path: &'static str) -> Reply {
+fn redirect(path: &str) -> Reply {
     let mut reply = text(StatusCode::SEE_OTHER, "");
-    reply
-        .headers_mut()
-        .insert(LOCATION, HeaderValue::from_static(path));
+    reply.headers_mut().insert(
+        LOCATION,
+        HeaderValue::from_str(path).expect("Redirect paths contain only URL-safe characters"),
+    );
     reply
 }
 
@@ -499,4 +544,39 @@ fn busy() -> Reply {
         StatusCode::TOO_MANY_REQUESTS,
         "Too many active logins. Try again later.",
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn callback_only_accepts_a_single_local_port() {
+        let challenge = URL_SAFE_NO_PAD.encode([42; 32]);
+        let query = format!("challenge={challenge}");
+        for invalid in [
+            "port=0",
+            "port=443",
+            "port=65536",
+            "port=3000&port=4000",
+            "port=3000@outside.example",
+            "port=3000&redirect_uri=https://outside.example",
+        ] {
+            assert!(Publisher::parse(&format!("{query}&{invalid}")).is_none());
+        }
+
+        let login = Publisher::parse(&format!("{query}&port=3000")).unwrap();
+        let reply = login.complete("test-code".into());
+        assert_eq!(reply.status(), StatusCode::SEE_OTHER);
+        assert_eq!(
+            reply.headers()[LOCATION],
+            format!("http://127.0.0.1:3000/callback/{challenge}?code=test-code")
+        );
+
+        let manual = Publisher::parse(&query)
+            .unwrap()
+            .complete("test-code".into());
+        assert_eq!(manual.status(), StatusCode::OK);
+        assert!(!manual.headers().contains_key(LOCATION));
+    }
 }
