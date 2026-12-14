@@ -70,6 +70,14 @@ async fn run() -> Result<(), Error> {
     let app = Router::new()
         .route("/connect", any(connect))
         .route("/", get(dashboard))
+        .route(
+            "/logo.svg",
+            get(|| async { svg(include_str!("../assets/tamesu-horizontal.svg")) }),
+        )
+        .route(
+            "/favicon.svg",
+            get(|| async { svg(include_str!("../assets/tamesu-icon.svg")) }),
+        )
         .route("/stats", get(stats))
         .route("/signed-out", get(signed_out))
         .route("/auth/{*path}", any(authorize))
@@ -167,6 +175,10 @@ fn private(mut response: Reply) -> Reply {
     response
 }
 
+fn svg(image: &'static str) -> impl IntoResponse {
+    ([(CONTENT_TYPE, "image/svg+xml")], image)
+}
+
 fn html(page: &'static str) -> Reply {
     let mut response = text(StatusCode::OK, page);
     let headers = response.headers_mut();
@@ -177,8 +189,8 @@ fn html(page: &'static str) -> Reply {
     headers.insert(
         "content-security-policy",
         HeaderValue::from_static(
-            "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; \
-             connect-src 'self'; form-action 'self'; frame-ancestors 'none'",
+            "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src \
+             'self'; connect-src 'self'; form-action 'self'; frame-ancestors 'none'",
         ),
     );
     private(response)

@@ -1,4 +1,6 @@
-# Tamesu
+<h1 align="center">
+  <img src="crates/tamesu_server/assets/tamesu-stacked.svg" width="220" alt="Tamesu">
+</h1>
 
 Tamesu gives a local HTTP service a public URL. Run one relay on a server. Each developer runs the CLI next to the service they want to share. The CLI connects to the relay, so developers do not need to open a port or change DNS.
 

@@ -4,6 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Tamesu | HTTP relay</title>
+  <link rel="icon" href="/favicon.svg" type="image/svg+xml">
   <style>
     :root {
       --ink: #112337;
@@ -22,14 +23,14 @@
     header { background: white; border-bottom: 1px solid var(--line); }
     main, header > div { width: min(1040px, 91%); margin: auto; }
     main { padding: 40px 0 60px; }
-    header > div, .heading, .brand, .status, .refresh, dt, h2 {
+    header > div, .heading, .status, .refresh, dt, h2 {
       display: flex;
       align-items: center;
       gap: 10px;
     }
     header > div, .heading { justify-content: space-between; }
     header > div { min-height: 72px; }
-    .brand { font-size: 23px; font-weight: 750; letter-spacing: -.05em; }
+    .brand { width: 164px; height: auto; }
     .status, .refresh { font-size: 13px; color: var(--muted); }
     .status::before, #active td:first-child::before {
       content: '';
@@ -136,8 +137,7 @@
     @media (max-width: 620px) {
       header > div { min-height: 60px; }
       main { padding-top: 26px; }
-      .brand { font-size: 20px; }
-      .brand svg { width: 30px; }
+      .brand { width: min(38vw, 140px); }
       #updated, .refresh .icon, #active td:first-child::before { display: none; }
       .refresh, dt { font-size: 12px; }
       .overview, section, #notice { margin-top: 16px; border-radius: 12px; }
@@ -162,14 +162,7 @@
 <body>
   <header>
     <div>
-      <div class="brand">
-        <svg width="36" height="36" viewBox="0 0 36 36" aria-hidden="true">
-          <rect width="36" height="36" rx="10" fill="#63f2c6"/>
-          <path d="M6 14l5-6h19l-5 6h-5v10l-6 5V14z" fill="#112337"/>
-          <path d="M23 17h6l-6 7zM7 17h4v5z" fill="#087557"/>
-        </svg>
-        Tamesu
-      </div>
+      <img class="brand" src="/logo.svg" width="164" height="41" alt="Tamesu">
       <div class="status">
         <span id="connection" role="status">Connecting</span>
         <span id="updated"></span>
