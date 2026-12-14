@@ -22,6 +22,9 @@ jobs:
       - name: Install Nix
         uses: cachix/install-nix-action@v31
 
+      - name: Enable Magic Nix Cache
+        uses: DeterminateSystems/magic-nix-cache-action@v14
+
       - name: Build CLI and server
         run: |
           nix build --no-link --print-out-paths .#tamesu .#tamesu_server > "$RUNNER_TEMP/tamesu-paths"
