@@ -251,15 +251,41 @@ Open the link from the CLI in a browser on the same computer and sign in. The br
 
 If the CLI runs on a different computer, such as over SSH, use `tamesu login <URL> --manual` and paste the code into the terminal.
 
+### Share an HTTP service
+
 Start your service, then run:
 
 ```sh
-tamesu share http://127.0.0.1:3000
+tamesu share :3000
 ```
+
+`:3000` is short for `http://localhost:3000`. You can also use a full URL such as `http://127.0.0.1:3000`.
 
 To run the CLI from a checkout without installing it, replace `tamesu` with `cargo run --locked -p tamesu --`.
 
 Keep the command running. It prints a URL such as `https://relay.example.com/Ab3dEf12/`. A `POST` to `https://relay.example.com/Ab3dEf12/hooks/build?run=42` reaches `http://127.0.0.1:3000/hooks/build?run=42`. The visitor cannot change the target host or port. Press Ctrl+C to close the tunnel.
+
+### Serve a file or directory
+
+Use `serve` when you do not have a local HTTP server. Choose a file or directory that is safe to make public.
+
+```sh
+tamesu serve ./report.pdf
+tamesu serve ./public
+```
+
+A file is available at the tunnel URL. For a directory, Tamesu serves `index.html` if present. Otherwise, it lists the files and subdirectories. It skips names that start with a dot and does not follow symbolic links inside the directory. Each response can contain up to 8 MiB.
+
+### Choose a tunnel name
+
+```sh
+tamesu share :3000 --name demo
+tamesu serve ./public --name docs
+```
+
+These commands give you `https://relay.example.com/demo/` and `https://relay.example.com/docs/`. Without a name, the relay assigns a random ID.
+
+Names are case-sensitive. Use 1 to 64 ASCII letters, digits, hyphens or underscores. The relay reserves `auth`, `connect`, `stats` and `signed-out`. If a name is in use, choose another. **Anyone who can publish a tunnel can reuse the name after you disconnect.**
 
 ## Build the image locally
 
