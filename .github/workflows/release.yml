@@ -1,0 +1,54 @@
+name: Publish image
+
+on:
+  push:
+    branches:
+      - main
+
+concurrency:
+  group: publish-image-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  publish:
+    name: Build and publish AMD64 image
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install Nix
+        uses: cachix/install-nix-action@v31
+
+      - name: Enable Magic Nix Cache
+        uses: DeterminateSystems/magic-nix-cache-action@v14
+
+      - name: Build image
+        run: nix build .#docker
+
+      - name: Install Skopeo
+        run: |
+          skopeo=$(nix build --inputs-from . --no-link --print-out-paths 'nixpkgs#skopeo^out')
+          echo "$skopeo/bin" >> "$GITHUB_PATH"
+          echo "SKOPEO_POLICY=$skopeo/etc/containers/default-policy.json" >> "$GITHUB_ENV"
+
+      - name: Publish and verify image
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: bash
+        run: |
+          image="ghcr.io/${GITHUB_REPOSITORY,,}"
+          commit="main-${GITHUB_SHA:0:7}"
+          export REGISTRY_AUTH_FILE="$RUNNER_TEMP/ghcr.json"
+          trap 'rm -f "$REGISTRY_AUTH_FILE"' EXIT
+          printf '%s' "$GHCR_TOKEN" | skopeo login --username "$GITHUB_ACTOR" --password-stdin ghcr.io
+          for tag in "$commit" latest-unstable; do
+            skopeo copy --policy "$SKOPEO_POLICY" docker-archive:result "docker://$image:$tag"
+            skopeo inspect --no-tags "docker://$image:$tag"
+          done
