@@ -23,6 +23,15 @@ const HEAD_LIMIT: usize = 512 * 1024;
 
 pub const MESSAGE_LIMIT: usize = BODY_LIMIT + HEAD_LIMIT;
 
+/// A tunnel name must fit in one path segment and leave relay routes available.
+pub fn valid_name(name: &str) -> bool {
+    (1..=64).contains(&name.len())
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+        && !matches!(name, "auth" | "connect" | "stats" | "signed-out")
+}
+
 #[derive(Deserialize, Serialize)]
 pub struct Call {
     pub id: u64,
@@ -116,6 +125,28 @@ pub fn strip_routing_headers(headers: &mut HeaderMap) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tunnel_names_cannot_claim_relay_routes_or_change_the_path() {
+        assert!(valid_name("demo-1_ABC"));
+        assert!(valid_name(&"x".repeat(64)));
+        assert!(!valid_name(&"x".repeat(65)));
+        for name in [
+            "",
+            "auth",
+            "stats",
+            "connect",
+            "signed-out",
+            "logo.svg",
+            "favicon.svg",
+            "..",
+            "a/b",
+            "a?b",
+            "a%2fb",
+        ] {
+            assert!(!valid_name(name), "{name}");
+        }
+    }
 
     #[test]
     fn preserve_binary_body_and_repeated_headers() {

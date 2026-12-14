@@ -47,7 +47,7 @@ enum Error {
 
 struct Relay {
     auth: Auth,
-    routes: Routes,
+    routes: Rc<Routes>,
 }
 
 // Axum requires Send handlers. Cyper polls them on the Compio thread that
@@ -65,7 +65,7 @@ async fn run() -> Result<(), Error> {
     let public = &public[..Position::BeforePath];
     let relay = Relay {
         auth: Auth::new(config.oidc, public).await?,
-        routes: Routes::new(public.to_owned()),
+        routes: Rc::new(Routes::new(public.to_owned())),
     };
     let app = Router::new()
         .route("/connect", any(connect))
@@ -104,11 +104,27 @@ async fn connect(State(app): State<App>, req: Request) -> Response {
     let Ok(upgrade) = upgrade else {
         return text(StatusCode::BAD_REQUEST, "Expected a WebSocket upgrade").into_response();
     };
+    let name = match parts.uri.query() {
+        None => None,
+        Some(query) => {
+            let Some(name) = query
+                .strip_prefix("name=")
+                .filter(|name| wire::valid_name(name))
+            else {
+                return text(StatusCode::BAD_REQUEST, "Invalid or reserved tunnel name")
+                    .into_response();
+            };
+            Some(name)
+        }
+    };
+    let Some(registration) = app.routes.register(subject, name) else {
+        return text(StatusCode::CONFLICT, "Tunnel name already in use").into_response();
+    };
     upgrade
         .max_frame_size(wire::MESSAGE_LIMIT)
         .max_message_size(wire::MESSAGE_LIMIT)
         .on_upgrade(move |socket| async move {
-            if let Err(error) = app.routes.publish(subject, socket).await {
+            if let Err(error) = registration.publish(socket).await {
                 eprintln!("Tunnel closed: {}", Report::from_error(error));
             }
         })

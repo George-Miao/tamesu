@@ -91,24 +91,23 @@ impl Routes {
         }
     }
 
-    pub(super) async fn publish(
-        &self,
+    // Claim the name before the WebSocket upgrade. The registration releases
+    // it even if the upgrade fails or the publisher disconnects.
+    pub(super) fn register(
+        self: &Rc<Self>,
         subject: Rc<str>,
-        mut socket: WebSocket,
-    ) -> Result<(), Error> {
-        let (registration, queue) = self.register(subject);
-        let tunnel = &registration.tunnel;
-        let url = format!("{}/{}/", self.public, tunnel.record.label);
-        timeout(WRITE_TIMEOUT, socket.send(Message::Text(url.into()))).await??;
-        tunnel.run(socket, queue).await
-    }
-
-    fn register(&self, subject: Rc<str>) -> (Registration<'_>, Receiver<(u64, Message)>) {
-        let label = loop {
-            let id = URL_SAFE_NO_PAD.encode(rand::random::<[u8; 9]>());
-            if !self.live.borrow().contains_key(id.as_str()) {
-                break Rc::<str>::from(id);
-            }
+        name: Option<&str>,
+    ) -> Option<Registration> {
+        let mut live = self.live.borrow_mut();
+        let label: Rc<str> = match name {
+            Some(name) if live.contains_key(name) => return None,
+            Some(name) => name.into(),
+            None => loop {
+                let id = URL_SAFE_NO_PAD.encode(rand::random::<[u8; 9]>());
+                if !live.contains_key(id.as_str()) {
+                    break id.into();
+                }
+            },
         };
         let owner = self.owners.borrow_mut().entry(subject).or_default().clone();
         owner.total.set(owner.total.get() + 1);
@@ -126,14 +125,12 @@ impl Routes {
             out,
             pending: RefCell::default(),
         });
-        self.live.borrow_mut().insert(label, tunnel.clone());
-        (
-            Registration {
-                routes: self,
-                tunnel,
-            },
+        live.insert(label, tunnel.clone());
+        Some(Registration {
+            routes: self.clone(),
+            tunnel,
             queue,
-        )
+        })
     }
 
     pub(super) async fn visit(&self, req: Request) -> Reply {
@@ -159,12 +156,21 @@ impl Routes {
     }
 }
 
-struct Registration<'a> {
-    routes: &'a Routes,
+pub(super) struct Registration {
+    routes: Rc<Routes>,
     tunnel: Rc<Tunnel>,
+    queue: Receiver<(u64, Message)>,
 }
 
-impl Drop for Registration<'_> {
+impl Registration {
+    pub(super) async fn publish(self, mut socket: WebSocket) -> Result<(), Error> {
+        let url = format!("{}/{}/", self.routes.public, self.tunnel.record.label);
+        timeout(WRITE_TIMEOUT, socket.send(Message::Text(url.into()))).await??;
+        self.tunnel.run(socket, &self.queue).await
+    }
+}
+
+impl Drop for Registration {
     fn drop(&mut self) {
         let tunnel = &self.tunnel;
         let record = &tunnel.record;
@@ -229,7 +235,7 @@ impl Tunnel {
     async fn run(
         &self,
         mut socket: WebSocket,
-        queue: Receiver<(u64, Message)>,
+        queue: &Receiver<(u64, Message)>,
     ) -> Result<(), Error> {
         let mut next_ping = Instant::now() + PING;
         let mut waiting = false;
@@ -290,9 +296,9 @@ mod tests {
 
     #[compio::test]
     async fn disconnect_cancels_calls_and_only_updates_the_owner() {
-        let routes = Routes::new("https://relay.test".to_owned());
-        let (alice, _a) = routes.register("alice".into());
-        let (bob, _b) = routes.register("bob".into());
+        let routes = Rc::new(Routes::new("https://relay.test".to_owned()));
+        let alice = routes.register("alice".into(), None).unwrap();
+        let bob = routes.register("bob".into(), None).unwrap();
         let tunnel = alice.tunnel.clone();
         let (_pending, reply) = tunnel.reserve().unwrap();
         let before = stats(&routes, "bob").await;
@@ -316,10 +322,29 @@ mod tests {
         assert!(after["history"][0]["ended"].is_number());
     }
 
+    #[compio::test]
+    async fn a_name_is_exclusive_until_disconnect() {
+        let routes = Rc::new(Routes::new("https://relay.test".to_owned()));
+        let alice = routes.register("alice".into(), Some("preview")).unwrap();
+        assert!(routes.register("bob".into(), Some("preview")).is_none());
+        assert_eq!(stats(&routes, "bob").await["total"], 0);
+        assert_eq!(
+            stats(&routes, "alice").await["active"][0]["label"],
+            "preview"
+        );
+        drop(alice);
+        let _bob = routes.register("bob".into(), Some("preview")).unwrap();
+        assert_eq!(stats(&routes, "bob").await["active"][0]["label"], "preview");
+        assert_eq!(
+            stats(&routes, "alice").await["history"][0]["label"],
+            "preview"
+        );
+    }
+
     #[test]
     fn cancellation_releases_capacity_without_reusing_request_ids() {
-        let routes = Routes::new("https://relay.test".to_owned());
-        let (registration, _queue) = routes.register("alice".into());
+        let routes = Rc::new(Routes::new("https://relay.test".to_owned()));
+        let registration = routes.register("alice".into(), None).unwrap();
         let tunnel = &registration.tunnel;
         let mut calls: Vec<_> = (0..MAX_CALLS).map(|_| tunnel.reserve().unwrap()).collect();
         assert!(tunnel.reserve().is_none());
