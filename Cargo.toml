@@ -12,6 +12,8 @@ async-channel = "2"
 axum = { version = "0.8", default-features = false, features = ["http1"] }
 base64 = "0.22"
 bytes = "1"
+cap-fs-ext = "4"
+cap-std = "4"
 clap = { version = "4", features = ["derive", "env"] }
 compio = { version = "0.19.2", features = ["macros", "net", "polling", "time"] }
 cyper-axum = { version = "0.9", features = ["ws"] }
@@ -23,7 +25,10 @@ http = "1"
 http-body-util = "0.1"
 http-serde = "2"
 hyper = { version = "1", features = ["http1"] }
+libc = "0.2"
+mime_guess = { version = "2", default-features = false }
 openidconnect = { version = "4", default-features = false }
+percent-encoding = "2"
 postcard = { version = "1", default-features = false, features = ["use-std"] }
 rand = "0.9"
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "tls12"] }

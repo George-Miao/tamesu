@@ -1,6 +1,8 @@
 mod config;
+mod files;
 mod login;
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -19,7 +21,13 @@ use tamesu_core::wire::{self, Answer, Call};
 use tamesu_core::{TransportError, connect, send};
 use url::{Position, Url};
 
-use self::config::Command;
+use self::config::{Command, Source};
+use self::files::Files;
+
+enum Target {
+    Http(Url),
+    Files(Arc<Files>),
+}
 
 #[derive(Debug, Snafu)]
 enum Error {
@@ -28,6 +36,15 @@ enum Error {
 
     #[snafu(transparent)]
     Login { source: login::Error },
+
+    #[snafu(transparent)]
+    Files { source: files::Error },
+
+    #[snafu(display("The tunnel name is already in use"))]
+    NameTaken,
+
+    #[snafu(display("The relay did not assign the requested name"))]
+    NameMismatch,
 
     #[snafu(display("Cannot connect to the relay"))]
     Connect { source: TransportError },
@@ -85,19 +102,33 @@ async fn main() -> Report<Error> {
 async fn run() -> Result<(), Error> {
     match config::load()? {
         Command::Login { relay, manual } => Ok(login::run(&relay, manual).await?),
-        Command::Share { relay, target } => share(&relay, &target).await,
+        Command::Publish {
+            relay,
+            source,
+            name,
+        } => {
+            let target = match source {
+                Source::Http(url) => Target::Http(url),
+                Source::Files(path) => Target::Files(Arc::new(Files::open(&path)?)),
+            };
+            share(&relay, &target, name.as_deref()).await
+        }
     }
 }
 
-async fn share(relay: &Url, target: &Url) -> Result<(), Error> {
+async fn share(relay: &Url, target: &Target, name: Option<&str>) -> Result<(), Error> {
     let token = login::load(relay)?;
     let scheme = if relay.scheme() == "https" {
         "wss"
     } else {
         "ws"
     };
-    let mut request =
-        format!("{scheme}://{}connect", &relay[Position::BeforeHost..]).into_client_request()?;
+    let mut endpoint = format!("{scheme}://{}connect", &relay[Position::BeforeHost..]);
+    if let Some(name) = name {
+        endpoint.push_str("?name=");
+        endpoint.push_str(name);
+    }
+    let mut request = endpoint.into_client_request()?;
     let mut auth = format!("Bearer {token}")
         .parse::<http::HeaderValue>()
         .context(CredentialSnafu)?;
@@ -115,6 +146,9 @@ async fn share(relay: &Url, target: &Url) -> Result<(), Error> {
                 {
                     return UnauthorizedSnafu.fail();
                 }
+                Err(SocketError::Http(response)) if response.status() == StatusCode::CONFLICT => {
+                    return NameTakenSnafu.fail();
+                }
                 result => result?,
             };
         let Some(Message::Text(url)) = socket.next().await.transpose()? else {
@@ -122,6 +156,9 @@ async fn share(relay: &Url, target: &Url) -> Result<(), Error> {
         };
         let url = Url::parse(&url).context(InvalidUrlSnafu)?;
         ensure!(url.origin() == relay.origin(), OriginMismatchSnafu);
+        if let Some(name) = name {
+            ensure!(url.path() == format!("/{name}/"), NameMismatchSnafu);
+        }
         println!("{url}");
         Ok(socket)
     })
@@ -152,7 +189,22 @@ async fn share(relay: &Url, target: &Url) -> Result<(), Error> {
     }
 }
 
-async fn forward(target: &Url, mut call: Call, body: Bytes) -> Result<Message, Error> {
+async fn forward(target: &Target, call: Call, body: Bytes) -> Result<Message, Error> {
+    let id = call.id;
+    let response = match target {
+        Target::Http(url) => proxy(url, call, body).await?,
+        Target::Files(files) => files.serve(call.method, call.path).await,
+    };
+    let (parts, body) = response.into_parts();
+    let answer = Answer {
+        id,
+        status: parts.status,
+        headers: parts.headers,
+    };
+    Ok(Message::Binary(wire::encode(&answer, &body)?))
+}
+
+async fn proxy(target: &Url, mut call: Call, body: Bytes) -> Result<Response<Bytes>, Error> {
     wire::strip_routing_headers(&mut call.headers);
     let mut req = Request::builder()
         .method(call.method)
@@ -170,13 +222,7 @@ async fn forward(target: &Url, mut call: Call, body: Bytes) -> Result<Message, E
         }
         Err(_) => failure(StatusCode::GATEWAY_TIMEOUT, "Target timed out"),
     };
-    let (parts, body) = response.into_parts();
-    let answer = Answer {
-        id: call.id,
-        status: parts.status,
-        headers: parts.headers,
-    };
-    Ok(Message::Binary(wire::encode(&answer, &body)?))
+    Ok(response)
 }
 
 fn failure(status: StatusCode, message: &'static str) -> Response<Bytes> {
