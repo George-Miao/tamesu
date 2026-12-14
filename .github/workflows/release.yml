@@ -4,26 +4,30 @@ on:
   push:
     branches:
       - main
+    tags:
+      - 'v[0-9]+.[0-9]+.[0-9]+'
 
 concurrency:
   group: publish-image-${{ github.ref }}
   cancel-in-progress: false
 
-permissions:
-  contents: read
-  packages: write
-
 jobs:
   publish:
     name: Build and publish AMD64 image
+    if: ${{ !github.event.deleted }}
+    permissions:
+      contents: read
+      packages: write
     runs-on: ubuntu-24.04
     steps:
-      - name: Checkout
+      - &checkout
+        name: Checkout
         uses: actions/checkout@v4
         with:
           persist-credentials: false
 
-      - name: Install Nix
+      - &nix
+        name: Install Nix
         uses: cachix/install-nix-action@v31
 
       - name: Enable Magic Nix Cache
@@ -32,23 +36,82 @@ jobs:
       - name: Build image
         run: nix build .#docker
 
-      - name: Install Skopeo
+      - &skopeo
+        name: Install Skopeo
         run: |
           skopeo=$(nix build --inputs-from . --no-link --print-out-paths 'nixpkgs#skopeo^out')
           echo "$skopeo/bin" >> "$GITHUB_PATH"
           echo "SKOPEO_POLICY=$skopeo/etc/containers/default-policy.json" >> "$GITHUB_ENV"
 
-      - name: Publish and verify image
+      - &login
+        name: Sign in to GHCR
         env:
           GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         shell: bash
         run: |
-          image="ghcr.io/${GITHUB_REPOSITORY,,}"
-          commit="main-${GITHUB_SHA:0:7}"
-          export REGISTRY_AUTH_FILE="$RUNNER_TEMP/ghcr.json"
+          echo "REGISTRY_AUTH_FILE=$RUNNER_TEMP/ghcr.json" >> "$GITHUB_ENV"
+          printf '%s' "$GHCR_TOKEN" | skopeo login --authfile "$RUNNER_TEMP/ghcr.json" \
+            --username "$GITHUB_ACTOR" --password-stdin ghcr.io
+
+      - name: Publish and verify image
+        shell: bash
+        run: |
           trap 'rm -f "$REGISTRY_AUTH_FILE"' EXIT
-          printf '%s' "$GHCR_TOKEN" | skopeo login --username "$GITHUB_ACTOR" --password-stdin ghcr.io
-          for tag in "$commit" latest-unstable; do
+          image="ghcr.io/${GITHUB_REPOSITORY,,}"
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+            tags=("$GITHUB_REF_NAME")
+          else
+            tags=("main-${GITHUB_SHA:0:7}" latest-unstable)
+          fi
+          for tag in "${tags[@]}"; do
             skopeo copy --policy "$SKOPEO_POLICY" docker-archive:result "docker://$image:$tag"
             skopeo inspect --no-tags "docker://$image:$tag"
           done
+
+  release:
+    name: Publish GitHub release
+    needs: publish
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - name: Create release if it does not exist
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          if gh release view "$GITHUB_REF_NAME" > /dev/null; then
+            exit 0
+          fi
+          gh release create "$GITHUB_REF_NAME" --verify-tag \
+            --title "Tamesu $GITHUB_REF_NAME" --generate-notes \
+            --notes "Docker: \`docker pull ghcr.io/${GITHUB_REPOSITORY,,}:$GITHUB_REF_NAME\`"
+
+  promote:
+    name: Update latest from the highest stable version
+    needs: release
+    concurrency: promote-stable-image
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - *checkout
+      - *nix
+      - *skopeo
+      - *login
+      - name: Promote and verify image
+        shell: bash
+        run: |
+          trap 'rm -f "$REGISTRY_AUTH_FILE"' EXIT
+          image="docker://ghcr.io/${GITHUB_REPOSITORY,,}"
+          # Select the newest version inside the lock, not the tag that started this run.
+          version=$(skopeo list-tags "$image" |
+            jq -r '.Tags[]' | grep -Ex 'v[0-9]+\.[0-9]+\.[0-9]+' | sort -V | tail -n 1)
+          skopeo copy --policy "$SKOPEO_POLICY" --preserve-digests "$image:$version" "$image:latest"
+          digest() {
+            skopeo inspect --no-tags --format '{{.Digest}}' "$image:$1"
+          }
+          expected=$(digest "$version")
+          test "$(digest latest)" = "$expected"
