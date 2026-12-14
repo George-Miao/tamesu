@@ -2,20 +2,20 @@
   <img src="crates/tamesu_server/assets/tamesu-stacked.svg" width="220" alt="Tamesu">
 </h1>
 
-Tamesu gives a local HTTP service a public URL. Run one relay on a server. Each developer runs the CLI next to the service they want to share. The CLI connects to the relay, so developers do not need to open a port or change DNS.
+The name Tamesu comes from the Japanese verb 試す (_tamesu_), which means "to try."
 
-**Anyone with the URL can visit the service.** OpenID Connect (OIDC) controls who can create tunnels and sign in to the dashboard. It does not protect the shared service. Add authentication to the service if it needs access control.
+Tamesu gives a local HTTP service a public URL with a relay server & CLI. Each developer runs the CLI next to the service they want to share and OpenID Connect (OIDC) controls who can create tunnels and sign in to the dashboard.
 
 ## Set up the relay
 
-Install Docker on a Linux host. Replace `relay.example.com` with your hostname in all steps. You only need a Cloudflare account if you use Cloudflare Tunnel.
+Install Docker on a Linux host. Replace `relay.example.com` with your hostname in all steps.
 
 ### 1. Set up OIDC
 
 1. In your identity provider, create a **confidential web application**. Use the authorization code flow with PKCE (S256) and the `openid` scope.
-2. Register `https://relay.example.com/auth/callback` as the redirect URI. The CLI and dashboard use the same URI.
-3. Copy the issuer URL, client ID and client secret. Use the exact issuer URL, not the discovery document URL.
-4. Find the subject ID (`sub`) for each user who can publish a tunnel. This value can differ from the user's name or email address.
+2. Register `https://relay.example.com/auth/callback` as the redirect URI.
+3. Copy the issuer URL, client ID and client secret.
+4. (Optional) If you want to limit who can create a channel, find the subject ID (`sub`) for each user.
 
 ### 2. Start the server with Docker
 
@@ -26,10 +26,10 @@ TAMESU_RELAY=https://relay.example.com
 OIDC_ISSUER=https://login.example.com/realms/team
 OIDC_CLIENT_ID=tamesu
 OIDC_CLIENT_SECRET=replace-with-your-client-secret
-OIDC_SUBJECTS=alice-id,bob-id
+OIDC_SUBJECTS=alice-id,bob-id #Optional
 ```
 
-Use commas between subject IDs. If you remove `OIDC_SUBJECTS`, **any user who can sign in to this OIDC application can publish a tunnel**.
+Use commas between subject IDs. If you remove `OIDC_SUBJECTS`, any user who can sign in to this OIDC application can publish a tunnel.
 
 Run these commands from the directory that contains `relay.env`:
 
@@ -38,19 +38,13 @@ chmod 600 relay.env
 docker run -d --name tamesu --restart unless-stopped \
   --env-file relay.env \
   -p 127.0.0.1:8080:8080 \
-  ghcr.io/george-miao/tamesu:latest-unstable
+  ghcr.io/george-miao/tamesu:latest
 docker logs tamesu
 ```
 
-Look for `Listening on` in the logs. Docker only exposes port 8080 to the host. Keep one relay instance running. It stores active tunnels, sign-ins and history in memory. After a restart, sign in again and start new tunnels.
-
 ### 3. Set up a reverse proxy (optional)
 
-You can expose the relay port directly through your own TLS listener and skip to step 4. For example, use `stunnel` on the Docker host to accept TLS on port 443 with your certificate and forward traffic to `127.0.0.1:8080`. The relay itself serves plain HTTP. Keep port 8080 private.
-
-For public traffic, use a proxy that limits how long a client can take to send HTTP headers. Neither `stunnel` nor the relay sets this timeout. A slow client can keep connections open without sending a complete request.
-
-If you use a reverse proxy, choose Cloudflare Tunnel, Caddy or NGINX. Run it on the Docker host, outside the relay container. Forward all paths to `http://127.0.0.1:8080` without changes.
+You can expose the relay port directly through your own TLS listener and skip to step 4. For example, use `stunnel` on the Docker host to accept TLS on port 443 with your certificate and forward traffic to `127.0.0.1:8080`. Here're three possible setups:
 
 #### Cloudflare Tunnel
 
@@ -66,6 +60,7 @@ Use one route for the whole hostname. Do not put a Cloudflare Access sign-in pag
 Point the DNS record for `relay.example.com` at the server. Allow inbound TCP traffic on ports 80 and 443. Keep port 8080 private.
 
 Use this `/etc/caddy/Caddyfile`. If you already have a global options block, put `servers` in that block. Caddy gets a TLS certificate automatically and supports WebSocket connections by default.
+
 ```caddyfile
 {
     servers {
@@ -78,7 +73,9 @@ relay.example.com {
     reverse_proxy 127.0.0.1:8080
 }
 ```
+
 Validate the file and reload Caddy:
+
 ```sh
 sudo caddy validate --config /etc/caddy/Caddyfile
 sudo systemctl reload caddy
@@ -89,6 +86,7 @@ sudo systemctl reload caddy
 Point the DNS record for `relay.example.com` at the server. Allow inbound TCP traffic on ports 80 and 443. Keep port 8080 private.
 
 Get a TLS certificate for your hostname first. Add these blocks inside the `http` section of your NGINX configuration. Change the certificate paths if necessary.
+
 ```nginx
 map $http_upgrade $tamesu_connection {
     default upgrade;
@@ -117,7 +115,9 @@ server {
     }
 }
 ```
+
 Check the configuration and reload NGINX:
+
 ```sh
 sudo nginx -t
 sudo systemctl reload nginx
@@ -125,7 +125,7 @@ sudo systemctl reload nginx
 
 ### 4. Check the relay
 
-Open `https://relay.example.com/` and sign in. The dashboard shows only your tunnels, history and views. Then use the CLI to share a service. If the dashboard works but the CLI cannot connect, check that the proxy allows WebSocket upgrades at `/connect`. Do not remove the tunnel ID from the path. The relay does that.
+Open `https://relay.example.com/` and sign in, then use the CLI to share a service. If the dashboard works but the CLI cannot connect, check that the proxy allows WebSocket upgrades at `/connect`. Do not remove the tunnel ID from the path. The relay does that.
 
 ## Local development
 
@@ -143,13 +143,7 @@ The shell includes Rust nightly, Cargo, rustfmt, Clippy, rust-analyzer and the n
 
 ### Option 2: Without Nix
 
-Install a C compiler, Make, CMake and pkg-config. On Debian or Ubuntu, run:
-
-```sh
-sudo apt-get install build-essential cmake pkg-config
-```
-
-Install [rustup](https://rustup.rs/), then select Rust nightly for this terminal. The project uses nightly settings for rustfmt.
+Install [rustup](https://rustup.rs/), then select Rust nightly. The project uses nightly settings for rustfmt.
 
 ```sh
 rustup toolchain install nightly --profile minimal --component rustfmt,clippy
@@ -220,5 +214,3 @@ docker load -i result
 ```
 
 Use the image name and tag that Docker prints in place of the GHCR image in step 2.
-
-On each push to `main`, GitHub Actions builds the Linux AMD64 image with Nix. It publishes two tags to GitHub Container Registry: `main-` followed by the first seven characters of the commit ID, and `latest-unstable`. Use the commit tag to keep a specific build. For a fork, use `ghcr.io/owner/repository` in lowercase. If the package is private, sign in with `docker login ghcr.io` before you pull it.
