@@ -3070,7 +3070,7 @@ dependencies = [
 
 [[package]]
 name = "tamesu"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-channel",
  "axum",
@@ -3099,7 +3099,7 @@ dependencies = [
 
 [[package]]
 name = "tamesu_core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "bytes",
  "compio",
@@ -3120,7 +3120,7 @@ dependencies = [
 
 [[package]]
 name = "tamesu_server"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-channel",
  "axum",
