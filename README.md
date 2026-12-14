@@ -90,6 +90,10 @@ docker run -d --name tamesu --restart unless-stopped \
 docker logs tamesu
 ```
 
+To use a specific release, replace `latest` with the Git tag, for example `v0.2.0`. The `latest` tag points to the highest stable version.
+
+When you push a tag in the form `vX.Y.Z`, GitHub Actions publishes the image with that tag and creates a GitHub release. Pushes to `main` update `latest-unstable` and `main-<short commit ID>` only.
+
 ### 3. Set up a reverse proxy (optional)
 
 You can expose the relay port directly through your own TLS listener and skip to step 4. For example, use `stunnel` on the Docker host to accept TLS on port 443 with your certificate and forward traffic to `127.0.0.1:8080`. Here're three possible setups:
