@@ -6,6 +6,7 @@ publish.workspace = true
 
 [dependencies]
 async-channel.workspace = true
+async-tungstenite.workspace = true
 axum.workspace = true
 base64.workspace = true
 bytes.workspace = true
@@ -16,6 +17,8 @@ futures-channel.workspace = true
 futures-util.workspace = true
 http.workspace = true
 http-body-util.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
 openidconnect.workspace = true
 rand.workspace = true
 send_wrapper.workspace = true
@@ -27,4 +30,5 @@ tamesu_core.workspace = true
 url.workspace = true
 
 [dev-dependencies]
+compio = { workspace = true, features = ["ws"] }
 tempfile.workspace = true

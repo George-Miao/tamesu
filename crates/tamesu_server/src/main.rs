@@ -8,12 +8,11 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use axum::Router;
-use axum::extract::{FromRequestParts, Request, State};
+use axum::extract::{Request, State};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{any, get};
 use compio::net::TcpListener;
 use compio::time::timeout;
-use cyper_axum::ws::WebSocketUpgrade;
 use http::StatusCode;
 use http::header::{CACHE_CONTROL, CONTENT_TYPE, HeaderValue, LOCATION};
 use send_wrapper::SendWrapper;
@@ -95,16 +94,14 @@ async fn run() -> Result<(), Error> {
     cyper_axum::serve(listener, app).await.context(ServeSnafu)
 }
 
-async fn connect(State(app): State<App>, req: Request) -> Response {
-    let (mut parts, _) = req.into_parts();
-    let upgrade = WebSocketUpgrade::from_request_parts(&mut parts, &()).await;
-    let Some(subject) = app.auth.authorized(&parts.headers) else {
+async fn connect(State(app): State<App>, mut req: Request) -> Response {
+    let Some(subject) = app.auth.authorized(req.headers()) else {
         return text(StatusCode::UNAUTHORIZED, "Sign in with tamesu login <URL>").into_response();
     };
-    let Ok(upgrade) = upgrade else {
+    let Some((response, upgrade)) = routes::upgrade(&mut req) else {
         return text(StatusCode::BAD_REQUEST, "Expected a WebSocket upgrade").into_response();
     };
-    let name = match parts.uri.query() {
+    let name = match req.uri().query() {
         None => None,
         Some(query) => {
             let Some(name) = query
@@ -120,14 +117,13 @@ async fn connect(State(app): State<App>, req: Request) -> Response {
     let Some(registration) = app.routes.register(subject, name) else {
         return text(StatusCode::CONFLICT, "Tunnel name already in use").into_response();
     };
-    upgrade
-        .max_frame_size(wire::MESSAGE_LIMIT)
-        .max_message_size(wire::MESSAGE_LIMIT)
-        .on_upgrade(move |socket| async move {
-            if let Err(error) = registration.publish(socket).await {
-                eprintln!("Tunnel closed: {}", Report::from_error(error));
-            }
-        })
+    compio::runtime::spawn(async move {
+        if let Err(error) = registration.publish(upgrade).await {
+            eprintln!("Tunnel closed: {}", Report::from_error(error));
+        }
+    })
+    .detach();
+    response
 }
 
 async fn visit(State(app): State<App>, req: Request) -> Reply {
