@@ -91,7 +91,7 @@ impl Files {
     }
 
     fn respond(&self, target: &str, head: bool) -> io::Result<Response<Bytes>> {
-        let path = target.split_once('?').map_or(target, |(path, _)| path);
+        let (path, query) = target.split_at(target.find('?').unwrap_or(target.len()));
         let Some(relative) = relative_path(path) else {
             return Ok(not_found());
         };
@@ -125,12 +125,12 @@ impl Files {
                 if !path.ends_with('/')
                     && let Some(name) = relative.file_name().and_then(|n| n.to_str())
                 {
+                    let name = utf8_percent_encode(name, NON_ALPHANUMERIC);
+                    let Ok(location) = HeaderValue::try_from(format!("./{name}/{query}")) else {
+                        return Ok(not_found());
+                    };
                     let mut response = failure(StatusCode::PERMANENT_REDIRECT, "");
-                    let location = format!("./{}/", utf8_percent_encode(name, NON_ALPHANUMERIC));
-                    response.headers_mut().insert(
-                        LOCATION,
-                        HeaderValue::from_str(&location).expect("Percent encoding produces ASCII"),
-                    );
+                    response.headers_mut().insert(LOCATION, location);
                     return Ok(response);
                 }
                 match dir.symlink_metadata("index.html") {
@@ -279,6 +279,16 @@ mod tests {
         std::os::unix::fs::symlink(".env", root.path().join(index)).unwrap();
         let dir = Dir::open_ambient_dir(root.path(), ambient_authority()).unwrap();
         assert!(serve_entry(&dir, index, false).is_err());
+    }
+
+    #[test]
+    fn directory_redirect_preserves_the_query() {
+        let root = tempfile::tempdir().unwrap();
+        fs::create_dir(root.path().join("my files")).unwrap();
+        let files = Files::open(root.path()).unwrap();
+        let reply = files.respond("/my%20files?tag=a+b&tag=%2F", false).unwrap();
+        assert_eq!(reply.status(), StatusCode::PERMANENT_REDIRECT);
+        assert_eq!(reply.headers()[LOCATION], "./my%20files/?tag=a+b&tag=%2F");
     }
 
     #[compio::test]
