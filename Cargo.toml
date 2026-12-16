@@ -9,6 +9,7 @@ publish = false
 
 [workspace.dependencies]
 async-channel = "2"
+async-tungstenite = { version = "0.34", features = ["tokio-runtime"] }
 axum = { version = "0.8", default-features = false, features = ["http1"] }
 base64 = "0.22"
 bytes = "1"
@@ -25,6 +26,7 @@ http = "1"
 http-body-util = "0.1"
 http-serde = "2"
 hyper = { version = "1", features = ["http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
 libc = "0.2"
 mime_guess = { version = "2", default-features = false }
 openidconnect = { version = "4", default-features = false }

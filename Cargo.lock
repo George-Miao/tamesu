@@ -107,6 +107,7 @@ dependencies = [
  "futures-util",
  "log",
  "pin-project-lite",
+ "tokio",
  "tungstenite",
 ]
 
@@ -3123,6 +3124,7 @@ name = "tamesu_server"
 version = "0.2.0"
 dependencies = [
  "async-channel",
+ "async-tungstenite",
  "axum",
  "base64 0.22.1",
  "bytes",
@@ -3133,6 +3135,8 @@ dependencies = [
  "futures-util",
  "http",
  "http-body-util",
+ "hyper",
+ "hyper-util",
  "openidconnect",
  "rand 0.9.5",
  "send_wrapper",

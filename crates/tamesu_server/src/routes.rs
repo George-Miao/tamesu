@@ -4,16 +4,24 @@ use std::rc::Rc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use async_channel::{Receiver, Sender};
+use async_tungstenite::WebSocketStream;
+use async_tungstenite::tokio::TokioAdapter;
+use async_tungstenite::tungstenite::handshake::server::create_response_with_body;
+use async_tungstenite::tungstenite::protocol::{Role, WebSocketConfig};
+use async_tungstenite::tungstenite::{Error as SocketError, Message};
+use axum::body::Body;
 use axum::extract::Request;
+use axum::response::Response;
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use bytes::Bytes;
 use compio::time::{sleep_until, timeout};
-use cyper_axum::ws::{Message, WebSocket};
 use futures_channel::oneshot;
-use futures_util::{FutureExt, select, select_biased};
+use futures_util::{AsyncWriteExt, FutureExt, SinkExt, StreamExt, select, select_biased};
 use http::StatusCode;
 use http::header::{CONTENT_TYPE, HeaderValue};
+use hyper::upgrade::{OnUpgrade, Upgraded};
+use hyper_util::rt::TokioIo;
 use serde::Serialize;
 use snafu::{Snafu, ensure};
 use tamesu_core::wire::{self, Answer, MAX_CALLS};
@@ -27,8 +35,14 @@ const HISTORY: usize = 50;
 
 #[derive(Debug, Snafu)]
 pub(super) enum Error {
+    #[snafu(display("Publisher upgrade failed"), context(false))]
+    Upgrade { source: hyper::Error },
+
     #[snafu(display("Publisher WebSocket failed"), context(false))]
-    Socket { source: axum::Error },
+    Socket {
+        #[snafu(source(from(SocketError, Box::new)))]
+        source: Box<SocketError>,
+    },
 
     #[snafu(display("Publisher write timed out"), context(false))]
     WriteTimeout { source: compio::time::Elapsed },
@@ -162,11 +176,35 @@ pub(super) struct Registration {
     queue: Receiver<(u64, Message)>,
 }
 
+type WebSocket = WebSocketStream<TokioAdapter<TokioIo<Upgraded>>>;
+
+// Keep access to the upgraded transport so we can flush the close reply.
+pub(super) fn upgrade(req: &mut Request) -> Option<(Response, OnUpgrade)> {
+    let response = create_response_with_body(req, Body::empty).ok()?;
+    Some((response, req.extensions_mut().remove::<OnUpgrade>()?))
+}
+
 impl Registration {
-    pub(super) async fn publish(self, mut socket: WebSocket) -> Result<(), Error> {
+    pub(super) async fn publish(self, upgrade: OnUpgrade) -> Result<(), Error> {
+        let io = TokioAdapter::new(TokioIo::new(upgrade.await?));
+        let config = WebSocketConfig::default()
+            .max_frame_size(Some(wire::MESSAGE_LIMIT))
+            .max_message_size(Some(wire::MESSAGE_LIMIT));
+        let mut socket = WebSocket::from_raw_socket(io, Role::Server, Some(config)).await;
         let url = format!("{}/{}/", self.routes.public, self.tunnel.record.label);
         timeout(WRITE_TIMEOUT, socket.send(Message::Text(url.into()))).await??;
-        self.tunnel.run(socket, &self.queue).await
+        if let Some(mut closing) = self.tunnel.run(socket, &self.queue).await? {
+            // Release the route and pending visits before waiting on the peer.
+            drop(self);
+            timeout(WRITE_TIMEOUT, async {
+                // Tungstenite finishes closing once it has written the frame.
+                // Cyper may still hold those bytes in its transport buffer.
+                closing.flush().await?;
+                closing.get_mut().flush().await.map_err(SocketError::Io)
+            })
+            .await??;
+        }
+        Ok(())
     }
 }
 
@@ -242,14 +280,15 @@ impl Tunnel {
         &self,
         mut socket: WebSocket,
         queue: &Receiver<(u64, Message)>,
-    ) -> Result<(), Error> {
+    ) -> Result<Option<WebSocket>, Error> {
         let mut next_ping = Instant::now() + PING;
         let mut waiting = false;
         loop {
             let message = select! {
-                result = socket.recv().fuse() => {
+                result = socket.next().fuse() => {
                     match result.transpose()? {
-                        None | Some(Message::Close(_)) => return Ok(()),
+                        None => return Ok(None),
+                        Some(Message::Close(_)) => return Ok(Some(socket)),
                         Some(Message::Binary(bytes)) => {
                             let (answer, body) = wire::decode::<Answer>(bytes)?;
                             ensure!(!answer.status.is_informational(), InvalidStatusSnafu);
@@ -264,7 +303,7 @@ impl Tunnel {
                     continue;
                 },
                 item = queue.recv().fuse() => {
-                    let Ok((id, message)) = item else { return Ok(()) };
+                    let Ok((id, message)) = item else { return Ok(None) };
                     if !self.pending.borrow().contains_key(&id) {
                         continue;
                     }
@@ -326,6 +365,63 @@ mod tests {
         assert_eq!(after["history"][0]["label"], tunnel.record.label.as_ref());
         assert_eq!(after["history"][0]["views"], 1);
         assert!(after["history"][0]["ended"].is_number());
+    }
+
+    #[compio::test]
+    async fn publisher_receives_close_reply_after_name_is_released() {
+        use axum::Router;
+        use axum::routing::get;
+        use compio::net::{TcpListener, TcpStream};
+        use compio::ws::tungstenite::protocol::CloseFrame;
+        use compio::ws::tungstenite::protocol::frame::coding::CloseCode;
+        use send_wrapper::SendWrapper;
+
+        let routes = Rc::new(Routes::new("https://relay.test".into()));
+        let state = SendWrapper::new(routes.clone());
+        let app = Router::new().route(
+            "/",
+            get(move |mut req: Request| async move {
+                let (response, upgrade) = upgrade(&mut req).unwrap();
+                let registration = state.register("alice".into(), Some("preview")).unwrap();
+                compio::runtime::spawn(async move {
+                    registration.publish(upgrade).await.unwrap();
+                })
+                .detach();
+                response
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let _server = compio::runtime::spawn(async move {
+            cyper_axum::serve(listener, app).await.unwrap();
+        });
+
+        let stream = TcpStream::connect(addr).await.unwrap();
+        let (mut client, _) =
+            compio::ws::client_async::<_, TcpStream, _>(format!("ws://{addr}/"), stream)
+                .await
+                .unwrap();
+        assert!(matches!(client.next().await, Some(Ok(Message::Text(_)))));
+        let body = futures_util::stream::pending::<Result<Bytes, std::io::Error>>();
+        let request = Request::post("/preview/upload")
+            .body(Body::from_stream(body))
+            .unwrap();
+        let mut visit = std::pin::pin!(routes.visit(request));
+        assert!(futures_util::poll!(&mut visit).is_pending());
+        let close = Message::Close(Some(CloseFrame {
+            code: CloseCode::Normal,
+            reason: "done".into(),
+        }));
+        client.send(close.clone()).await.unwrap();
+        let reply = timeout(Duration::from_secs(5), client.next())
+            .await
+            .unwrap();
+        assert_eq!(reply.unwrap().unwrap(), close);
+        assert_eq!(
+            visit.now_or_never().unwrap().status(),
+            StatusCode::BAD_GATEWAY
+        );
+        assert!(routes.register("bob".into(), Some("preview")).is_some());
     }
 
     #[compio::test]
