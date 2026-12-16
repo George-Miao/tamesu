@@ -9,9 +9,13 @@ use cap_fs_ext::{DirExt, FollowSymlinks, OpenOptionsFollowExt};
 use cap_std::ambient_authority;
 use cap_std::fs::{Dir, OpenOptions};
 use compio::runtime::spawn_blocking;
-use http::header::{ACCEPT_RANGES, ALLOW, CONTENT_RANGE, CONTENT_TYPE, IF_RANGE, LOCATION, RANGE};
+use http::header::{
+    ACCEPT_RANGES, ALLOW, CACHE_CONTROL, CONTENT_RANGE, CONTENT_TYPE, ETAG, IF_NONE_MATCH,
+    IF_RANGE, LOCATION, RANGE,
+};
 use http::{HeaderMap, HeaderValue, Method, Response, StatusCode};
 use percent_encoding::{NON_ALPHANUMERIC, percent_decode_str, utf8_percent_encode};
+use sha2::{Digest, Sha256};
 use snafu::{ResultExt, Snafu};
 use tamesu_core::wire::BODY_LIMIT;
 
@@ -36,12 +40,12 @@ enum Fetch {
 
 impl Fetch {
     fn get(headers: &HeaderMap) -> Self {
-        // We have no validators for If-Range and don't send multipart bodies.
+        // We don't send multipart bodies.
         let mut values = headers.get_all(RANGE).iter();
         let Some(value) = values.next() else {
             return Self::Full;
         };
-        if values.next().is_some() || headers.contains_key(IF_RANGE) {
+        if values.next().is_some() {
             return Self::Full;
         }
         value
@@ -135,15 +139,43 @@ impl Files {
                 .insert(ALLOW, HeaderValue::from_static("GET, HEAD"));
             return reply;
         }
-        let fetch = if method == Method::HEAD {
+        let requested = if method == Method::HEAD {
             Fetch::Head
         } else {
             Fetch::get(headers)
         };
+        // Conditional ranges must be cut from the very bytes we validate.
+        // Ordinary ranges still seek directly and HEAD needs no file read.
+        let fetch = if headers.contains_key(IF_NONE_MATCH)
+            || (method == Method::GET && headers.contains_key(IF_RANGE))
+        {
+            Fetch::Full
+        } else {
+            requested
+        };
         let files = Arc::clone(self);
-        let result = spawn_blocking(move || files.respond(&path, fetch)).await;
+        let result = spawn_blocking(move || {
+            let mut reply = files.respond(&path, fetch)?;
+            if reply.status().is_success() {
+                reply
+                    .headers_mut()
+                    .insert(CACHE_CONTROL, HeaderValue::from_static("private, no-cache"));
+                if matches!(fetch, Fetch::Full) {
+                    let tag = format!("\"{:x}\"", Sha256::digest(reply.body()));
+                    reply.headers_mut().insert(
+                        ETAG,
+                        HeaderValue::try_from(tag).expect("quoted hex is a valid ETag"),
+                    );
+                }
+            }
+            Ok::<_, io::Error>(reply)
+        })
+        .await;
         match result {
-            Ok(Ok(reply)) => reply,
+            Ok(Ok(mut reply)) => {
+                revalidate(&mut reply, requested, headers);
+                reply
+            }
             Ok(Err(error))
                 if matches!(
                     error.kind(),
@@ -266,6 +298,61 @@ fn too_large(head: bool) -> Response<Bytes> {
     failure(StatusCode::PAYLOAD_TOO_LARGE, message)
 }
 
+fn revalidate(reply: &mut Response<Bytes>, requested: Fetch, headers: &HeaderMap) {
+    if let Some(tag) = reply.headers().get(ETAG) {
+        let unchanged = headers.get_all(IF_NONE_MATCH).iter().any(|field| {
+            let field = field.as_bytes().trim_ascii();
+            // Our quoted hex tags contain no commas. A comma inside another
+            // opaque tag cannot produce a complete quoted match.
+            field == b"*"
+                || field.split(|&b| b == b',').any(|item| {
+                    let item = item.trim_ascii();
+                    item.strip_prefix(b"W/").unwrap_or(item) == tag.as_bytes()
+                })
+        });
+        if unchanged {
+            *reply.status_mut() = StatusCode::NOT_MODIFIED;
+            *reply.body_mut() = Bytes::new();
+            return;
+        }
+
+        let len = reply.body().len() as u64;
+        if let Some(range) = requested.range(len)
+            && reply.headers().contains_key(ACCEPT_RANGES)
+        {
+            let mut validators = headers.get_all(IF_RANGE).iter();
+            if let Some(value) = validators.next()
+                && (value.as_bytes().trim_ascii() != tag.as_bytes() || validators.next().is_some())
+            {
+                return;
+            }
+            set_range(reply, &range, len);
+            *reply.body_mut() = if range.is_empty() {
+                Bytes::new()
+            } else {
+                reply.body().slice(range.start as usize..range.end as usize)
+            };
+        }
+    }
+    if matches!(requested, Fetch::Head) {
+        *reply.body_mut() = Bytes::new();
+    }
+}
+
+fn set_range(reply: &mut Response<Bytes>, range: &Range<u64>, len: u64) {
+    let description = if range.is_empty() {
+        *reply.status_mut() = StatusCode::RANGE_NOT_SATISFIABLE;
+        format!("bytes */{len}")
+    } else {
+        *reply.status_mut() = StatusCode::PARTIAL_CONTENT;
+        format!("bytes {}-{}/{len}", range.start, range.end - 1)
+    };
+    reply.headers_mut().insert(
+        CONTENT_RANGE,
+        HeaderValue::try_from(description).expect("Byte offsets are valid header values"),
+    );
+}
+
 fn read_file(
     mut file: impl Read + Seek,
     len: u64,
@@ -285,21 +372,13 @@ fn read_file(
         .headers_mut()
         .insert(ACCEPT_RANGES, HeaderValue::from_static("bytes"));
     if let Some(range) = fetch.range(len) {
-        let description = if range.is_empty() {
-            *reply.status_mut() = StatusCode::RANGE_NOT_SATISFIABLE;
-            format!("bytes */{len}")
-        } else {
+        set_range(&mut reply, &range, len);
+        if !range.is_empty() {
             file.seek(SeekFrom::Start(range.start))?;
             let mut body = vec![0; (range.end - range.start) as usize];
             file.read_exact(&mut body)?;
             *reply.body_mut() = body.into();
-            *reply.status_mut() = StatusCode::PARTIAL_CONTENT;
-            format!("bytes {}-{}/{len}", range.start, range.end - 1)
-        };
-        reply.headers_mut().insert(
-            CONTENT_RANGE,
-            HeaderValue::try_from(description).expect("Byte offsets are valid header values"),
-        );
+        }
     } else if !head {
         let mut body = Vec::new();
         // The file can grow after the metadata check.
@@ -520,6 +599,57 @@ mod tests {
             assert_eq!(full.status(), StatusCode::OK);
             assert_eq!(full.body(), "abcdef");
         }
+    }
+
+    #[compio::test]
+    async fn revalidate_the_content_before_applying_a_range() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("index.html");
+        fs::write(&path, b"abcdef").unwrap();
+        let files = Arc::new(Files::open(root.path()).unwrap());
+        let mut headers = HeaderMap::new();
+        let first = files.serve(Method::GET, "/".into(), &headers).await;
+        let tag = &first.headers()[ETAG];
+        assert_eq!(first.headers()[CACHE_CONTROL], "private, no-cache");
+
+        headers.insert(RANGE, HeaderValue::from_static("bytes=1-3"));
+        headers.insert(IF_RANGE, tag.clone());
+        let part = files.serve(Method::GET, "/".into(), &headers).await;
+        assert_eq!(part.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(part.headers()[CONTENT_RANGE], "bytes 1-3/6");
+        assert_eq!(part.body(), "bcd");
+
+        let weak = format!("W/{}", tag.to_str().unwrap());
+        headers.insert(IF_RANGE, weak.parse().unwrap());
+        let full = files.serve(Method::GET, "/".into(), &headers).await;
+        assert_eq!(full.status(), StatusCode::OK);
+        assert_eq!(full.body(), "abcdef");
+
+        headers.insert(IF_NONE_MATCH, HeaderValue::from_static("\"other,*,tag\""));
+        headers.append(IF_NONE_MATCH, format!("\"old\", {weak}").parse().unwrap());
+        for method in [Method::GET, Method::HEAD] {
+            let reply = files.serve(method, "/".into(), &headers).await;
+            assert_eq!(reply.status(), StatusCode::NOT_MODIFIED);
+            assert_eq!(reply.headers()[ETAG], tag);
+            assert!(!reply.headers().contains_key(CONTENT_RANGE));
+            assert!(reply.body().is_empty());
+        }
+
+        fs::write(path, b"ABCDEF").unwrap();
+        headers.insert(IF_RANGE, tag.clone());
+        let changed = files.serve(Method::GET, "/".into(), &headers).await;
+        assert_eq!(changed.status(), StatusCode::OK);
+        assert_ne!(changed.headers()[ETAG], tag);
+        assert_eq!(changed.body(), "ABCDEF");
+
+        headers.remove(IF_RANGE);
+        let part = files.serve(Method::GET, "/".into(), &headers).await;
+        assert_eq!(part.body(), "BCD");
+        headers.insert(IF_NONE_MATCH, HeaderValue::from_static("*"));
+        let missing = files.serve(Method::GET, "/missing".into(), &headers).await;
+        assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+        let present = files.serve(Method::GET, "/".into(), &headers).await;
+        assert_eq!(present.status(), StatusCode::NOT_MODIFIED);
     }
 
     #[test]

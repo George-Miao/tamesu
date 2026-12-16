@@ -282,6 +282,8 @@ A file is available at the tunnel URL. For a directory, Tamesu serves `index.htm
 
 Clients can request a single byte range of a file, for example `Range: bytes=0-1023` for the first KiB. Files and generated directory listings must still fit within 8 MiB, even when requesting a smaller range.
 
+A full download includes a content-based `ETag`. Send it in `If-None-Match` to get `304 Not Modified` without downloading unchanged content again. To resume a download, send that same tag in `If-Range` with your `Range` header. If the file changed, Tamesu sends the new file in full.
+
 ### Choose a tunnel name
 
 ```sh
