@@ -104,7 +104,8 @@ impl Files {
                 }
                 let mut file = file.lock().expect("File reads do not panic");
                 file.rewind()?;
-                read_file(&mut *file, name, head)
+                let len = file.metadata()?.len();
+                read_file(&mut *file, len, name, head)
             }
             Self::Directory(root) => {
                 // Open each directory relative to its parent. The OS handle,
@@ -157,10 +158,11 @@ fn serve_entry(dir: &Dir, name: &Path, head: bool) -> io::Result<Response<Bytes>
         options.custom_flags(libc::O_NONBLOCK);
     }
     let file = dir.open_with(name, &options)?;
-    if !file.metadata()?.is_file() {
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
         return Ok(not_found());
     }
-    read_file(file, name, head)
+    read_file(file, metadata.len(), name, head)
 }
 
 fn relative_path(path: &str) -> Option<PathBuf> {
@@ -179,19 +181,25 @@ fn not_found() -> Response<Bytes> {
     failure(StatusCode::NOT_FOUND, "File not found")
 }
 
-fn too_large() -> Response<Bytes> {
-    failure(
-        StatusCode::PAYLOAD_TOO_LARGE,
-        "File or directory listing exceeds 8 MiB",
-    )
+fn too_large(head: bool) -> Response<Bytes> {
+    let message = if head {
+        ""
+    } else {
+        "File or directory listing exceeds 8 MiB"
+    };
+    failure(StatusCode::PAYLOAD_TOO_LARGE, message)
 }
 
-fn read_file(file: impl Read, path: &Path, head: bool) -> io::Result<Response<Bytes>> {
+fn read_file(file: impl Read, len: u64, path: &Path, head: bool) -> io::Result<Response<Bytes>> {
+    if len > BODY_LIMIT as u64 {
+        return Ok(too_large(head));
+    }
     let mut body = Vec::new();
     if !head {
+        // The file can grow after the metadata check.
         file.take(BODY_LIMIT as u64 + 1).read_to_end(&mut body)?;
         if body.len() > BODY_LIMIT {
-            return Ok(too_large());
+            return Ok(too_large(head));
         }
     }
     let mime = mime_guess::from_path(path)
@@ -239,7 +247,7 @@ fn listing(dir: &Dir, head: bool) -> io::Result<Response<Bytes>> {
         )
         .expect("Writing to a string cannot fail");
         if html.len() + 5 > BODY_LIMIT {
-            return Ok(too_large());
+            return Ok(too_large(head));
         }
     }
     html.push_str("</ul>");
@@ -268,6 +276,53 @@ mod tests {
             files.respond("/secret", false).unwrap().status(),
             StatusCode::NOT_FOUND
         );
+    }
+
+    #[test]
+    fn file_size_limits_apply_to_get_and_head_after_opening() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("file");
+        let file = File::create(&path).unwrap();
+        file.set_len(BODY_LIMIT as u64).unwrap();
+        let single = Files::open(&path).unwrap();
+        let directory = Files::open(root.path()).unwrap();
+        let targets = [(&single, "/"), (&directory, "/file")];
+
+        for (files, url) in targets {
+            let get = files.respond(url, false).unwrap();
+            assert_eq!(get.status(), StatusCode::OK);
+            assert_eq!(get.body().len(), BODY_LIMIT);
+            let head = files.respond(url, true).unwrap();
+            assert_eq!(head.status(), StatusCode::OK);
+            assert!(head.body().is_empty());
+        }
+
+        file.set_len(BODY_LIMIT as u64 + 1).unwrap();
+        for (files, url) in targets {
+            let head = files.respond(url, true).unwrap();
+            assert_eq!(head.status(), StatusCode::PAYLOAD_TOO_LARGE);
+            assert!(head.body().is_empty());
+            let get = files.respond(url, false).unwrap();
+            assert_eq!(get.status(), StatusCode::PAYLOAD_TOO_LARGE);
+            assert!(!get.body().is_empty());
+        }
+    }
+
+    #[test]
+    fn oversized_files_are_not_read_unless_the_size_is_stale() {
+        let mut file = tempfile::tempfile().unwrap();
+        let path = Path::new("file");
+        let before = file.metadata().unwrap().len();
+        file.set_len(BODY_LIMIT as u64 + 2).unwrap();
+        let after = file.metadata().unwrap().len();
+
+        let reply = read_file(&mut file, after, path, false).unwrap();
+        assert_eq!(reply.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        assert_eq!(file.stream_position().unwrap(), 0);
+
+        let reply = read_file(&mut file, before, path, false).unwrap();
+        assert_eq!(reply.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        assert_eq!(file.stream_position().unwrap(), BODY_LIMIT as u64 + 1);
     }
 
     #[cfg(unix)]
