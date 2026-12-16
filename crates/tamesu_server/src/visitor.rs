@@ -1,5 +1,6 @@
 use std::time::Duration;
 
+use axum::body::HttpBody;
 use axum::extract::Request;
 use bytes::Bytes;
 use compio::time::timeout;
@@ -55,6 +56,10 @@ fn filter_cookies(headers: &mut HeaderMap) {
     }
 }
 
+fn payload_too_large() -> Reply {
+    text(StatusCode::PAYLOAD_TOO_LARGE, "Request exceeds 8 MiB")
+}
+
 pub(super) async fn request(req: Request, path: String, id: u64) -> Result<Message, Reply> {
     let (mut parts, body) = req.into_parts();
     if parts.method == Method::CONNECT
@@ -65,6 +70,9 @@ pub(super) async fn request(req: Request, path: String, id: u64) -> Result<Messa
             StatusCode::BAD_REQUEST,
             "Only HTTP requests are supported",
         ));
+    }
+    if body.size_hint().lower() > BODY_LIMIT as u64 {
+        return Err(payload_too_large());
     }
     wire::strip_routing_headers(&mut parts.headers);
     filter_cookies(&mut parts.headers);
@@ -81,9 +89,7 @@ pub(super) async fn request(req: Request, path: String, id: u64) -> Result<Messa
     .await
     {
         Ok(Ok(body)) => body.to_bytes(),
-        Ok(Err(error)) if error.is::<LengthLimitError>() => {
-            return Err(text(StatusCode::PAYLOAD_TOO_LARGE, "Request exceeds 8 MiB"));
-        }
+        Ok(Err(error)) if error.is::<LengthLimitError>() => return Err(payload_too_large()),
         Ok(Err(_)) => return Err(text(StatusCode::BAD_REQUEST, "Invalid HTTP body")),
         Err(_) => return Err(text(StatusCode::REQUEST_TIMEOUT, "Upload timed out")),
     };
@@ -139,7 +145,18 @@ pub(super) fn response(answer: Answer, body: Bytes) -> Reply {
 
 #[cfg(test)]
 mod tests {
+    use axum::body::Body;
+
     use super::*;
+
+    #[compio::test]
+    async fn reject_known_oversized_uploads_without_polling() {
+        let body = Full::new(Bytes::from(vec![0; BODY_LIMIT + 1]))
+            .inspect_frame(|_| panic!("oversized body was polled"));
+        let req = Request::new(Body::new(body));
+        let reply = request(req, "/".into(), 1).await.unwrap_err();
+        assert_eq!(reply.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    }
 
     #[test]
     fn remove_only_the_first_segment() {
