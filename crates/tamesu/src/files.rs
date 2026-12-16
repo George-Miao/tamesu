@@ -1,5 +1,6 @@
 use std::fs::File;
-use std::io::{self, Read, Seek};
+use std::io::{self, Read, Seek, SeekFrom};
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -8,8 +9,8 @@ use cap_fs_ext::{DirExt, FollowSymlinks, OpenOptionsFollowExt};
 use cap_std::ambient_authority;
 use cap_std::fs::{Dir, OpenOptions};
 use compio::runtime::spawn_blocking;
-use http::header::{ALLOW, CONTENT_TYPE, LOCATION};
-use http::{HeaderValue, Method, Response, StatusCode};
+use http::header::{ACCEPT_RANGES, ALLOW, CONTENT_RANGE, CONTENT_TYPE, IF_RANGE, LOCATION, RANGE};
+use http::{HeaderMap, HeaderValue, Method, Response, StatusCode};
 use percent_encoding::{NON_ALPHANUMERIC, percent_decode_str, utf8_percent_encode};
 use snafu::{ResultExt, Snafu};
 use tamesu_core::wire::BODY_LIMIT;
@@ -23,6 +24,67 @@ pub(super) enum Error {
 
     #[snafu(display("Specify a regular file or directory"))]
     Unsupported,
+}
+
+#[derive(Clone, Copy)]
+enum Fetch {
+    Head,
+    Full,
+    Span { start: u64, end: u64 },
+    Suffix(u64),
+}
+
+impl Fetch {
+    fn get(headers: &HeaderMap) -> Self {
+        // We have no validators for If-Range and don't send multipart bodies.
+        let mut values = headers.get_all(RANGE).iter();
+        let Some(value) = values.next() else {
+            return Self::Full;
+        };
+        if values.next().is_some() || headers.contains_key(IF_RANGE) {
+            return Self::Full;
+        }
+        value
+            .to_str()
+            .ok()
+            .and_then(Self::parse)
+            .unwrap_or(Self::Full)
+    }
+
+    fn parse(value: &str) -> Option<Self> {
+        fn number(s: &str) -> Option<u64> {
+            // Decimal offsets have no protocol size limit. Any value above
+            // u64::MAX is already beyond the end of every file we can serve.
+            if s.is_empty() || !s.bytes().all(|c| c.is_ascii_digit()) {
+                return None;
+            }
+            Some(s.parse().unwrap_or(u64::MAX))
+        }
+
+        let (unit, range) = value.split_once('=')?;
+        if !unit.eq_ignore_ascii_case("bytes") {
+            return None;
+        }
+        let (start, end) = range.split_once('-')?;
+        if start.is_empty() {
+            return Some(Self::Suffix(number(end)?));
+        }
+        let start = number(start)?;
+        let end = if end.is_empty() {
+            u64::MAX
+        } else {
+            number(end)?
+        };
+        (start <= end).then_some(Self::Span { start, end })
+    }
+
+    fn range(self, len: u64) -> Option<Range<u64>> {
+        match self {
+            Self::Head | Self::Full => None,
+            Self::Span { start, end } => Some(start..end.saturating_add(1).min(len)),
+            Self::Suffix(n) => Some(len.saturating_sub(n)..len),
+        }
+    }
 }
 
 pub(super) enum Files {
@@ -57,7 +119,12 @@ impl Files {
         })
     }
 
-    pub(super) async fn serve(self: &Arc<Self>, method: Method, path: String) -> Response<Bytes> {
+    pub(super) async fn serve(
+        self: &Arc<Self>,
+        method: Method,
+        path: String,
+        headers: &HeaderMap,
+    ) -> Response<Bytes> {
         if method != Method::GET && method != Method::HEAD {
             let mut reply = failure(
                 StatusCode::METHOD_NOT_ALLOWED,
@@ -68,8 +135,13 @@ impl Files {
                 .insert(ALLOW, HeaderValue::from_static("GET, HEAD"));
             return reply;
         }
+        let fetch = if method == Method::HEAD {
+            Fetch::Head
+        } else {
+            Fetch::get(headers)
+        };
         let files = Arc::clone(self);
-        let result = spawn_blocking(move || files.respond(&path, method == Method::HEAD)).await;
+        let result = spawn_blocking(move || files.respond(&path, fetch)).await;
         match result {
             Ok(Ok(reply)) => reply,
             Ok(Err(error))
@@ -90,7 +162,7 @@ impl Files {
         }
     }
 
-    fn respond(&self, target: &str, head: bool) -> io::Result<Response<Bytes>> {
+    fn respond(&self, target: &str, fetch: Fetch) -> io::Result<Response<Bytes>> {
         let (path, query) = target.split_at(target.find('?').unwrap_or(target.len()));
         let Some(relative) = relative_path(path) else {
             return Ok(not_found());
@@ -103,9 +175,11 @@ impl Files {
                     return Ok(not_found());
                 }
                 let mut file = file.lock().expect("File reads do not panic");
-                file.rewind()?;
+                if matches!(fetch, Fetch::Full) {
+                    file.rewind()?;
+                }
                 let len = file.metadata()?.len();
-                read_file(&mut *file, len, name, head)
+                read_file(&mut *file, len, name, fetch)
             }
             Self::Directory(root) => {
                 // Open each directory relative to its parent. The OS handle,
@@ -118,7 +192,7 @@ impl Files {
                     if kind.is_dir() {
                         dir = dir.open_dir_nofollow(part)?;
                     } else if kind.is_file() && parts.peek().is_none() && !path.ends_with('/') {
-                        return serve_entry(&dir, Path::new(part), head);
+                        return serve_entry(&dir, Path::new(part), fetch);
                     } else {
                         return Ok(not_found());
                     }
@@ -136,10 +210,12 @@ impl Files {
                 }
                 match dir.symlink_metadata("index.html") {
                     Ok(metadata) if metadata.is_file() => {
-                        serve_entry(&dir, Path::new("index.html"), head)
+                        serve_entry(&dir, Path::new("index.html"), fetch)
                     }
                     Ok(_) => Ok(not_found()),
-                    Err(error) if error.kind() == io::ErrorKind::NotFound => listing(&dir, head),
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                        listing(&dir, matches!(fetch, Fetch::Head))
+                    }
                     Err(error) => Err(error),
                 }
             }
@@ -147,7 +223,7 @@ impl Files {
     }
 }
 
-fn serve_entry(dir: &Dir, name: &Path, head: bool) -> io::Result<Response<Bytes>> {
+fn serve_entry(dir: &Dir, name: &Path, fetch: Fetch) -> io::Result<Response<Bytes>> {
     // An entry can change after the metadata check. Do not follow a new
     // symlink or wait for a writer if a pipe replaces the file.
     let mut options = OpenOptions::new();
@@ -162,7 +238,7 @@ fn serve_entry(dir: &Dir, name: &Path, head: bool) -> io::Result<Response<Bytes>
     if !metadata.is_file() {
         return Ok(not_found());
     }
-    read_file(file, metadata.len(), name, head)
+    read_file(file, metadata.len(), name, fetch)
 }
 
 fn relative_path(path: &str) -> Option<PathBuf> {
@@ -190,22 +266,50 @@ fn too_large(head: bool) -> Response<Bytes> {
     failure(StatusCode::PAYLOAD_TOO_LARGE, message)
 }
 
-fn read_file(file: impl Read, len: u64, path: &Path, head: bool) -> io::Result<Response<Bytes>> {
+fn read_file(
+    mut file: impl Read + Seek,
+    len: u64,
+    path: &Path,
+    fetch: Fetch,
+) -> io::Result<Response<Bytes>> {
+    let head = matches!(fetch, Fetch::Head);
     if len > BODY_LIMIT as u64 {
         return Ok(too_large(head));
     }
-    let mut body = Vec::new();
-    if !head {
+
+    let mime = mime_guess::from_path(path)
+        .first_raw()
+        .unwrap_or("application/octet-stream");
+    let mut reply = content(mime, Bytes::new());
+    reply
+        .headers_mut()
+        .insert(ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+    if let Some(range) = fetch.range(len) {
+        let description = if range.is_empty() {
+            *reply.status_mut() = StatusCode::RANGE_NOT_SATISFIABLE;
+            format!("bytes */{len}")
+        } else {
+            file.seek(SeekFrom::Start(range.start))?;
+            let mut body = vec![0; (range.end - range.start) as usize];
+            file.read_exact(&mut body)?;
+            *reply.body_mut() = body.into();
+            *reply.status_mut() = StatusCode::PARTIAL_CONTENT;
+            format!("bytes {}-{}/{len}", range.start, range.end - 1)
+        };
+        reply.headers_mut().insert(
+            CONTENT_RANGE,
+            HeaderValue::try_from(description).expect("Byte offsets are valid header values"),
+        );
+    } else if !head {
+        let mut body = Vec::new();
         // The file can grow after the metadata check.
         file.take(BODY_LIMIT as u64 + 1).read_to_end(&mut body)?;
         if body.len() > BODY_LIMIT {
             return Ok(too_large(head));
         }
+        *reply.body_mut() = body.into();
     }
-    let mime = mime_guess::from_path(path)
-        .first_raw()
-        .unwrap_or("application/octet-stream");
-    Ok(content(mime, body))
+    Ok(reply)
 }
 
 fn content(mime: &'static str, body: impl Into<Bytes>) -> Response<Bytes> {
@@ -280,12 +384,12 @@ mod tests {
         fs::write(root.path().join("secret"), b"private").unwrap();
         let files = Files::open(&path).unwrap();
         for url in ["/", "/my%20file.txt?download=1"] {
-            let reply = files.respond(url, false).unwrap();
+            let reply = files.respond(url, Fetch::Full).unwrap();
             assert_eq!(reply.headers()[CONTENT_TYPE], "text/plain");
             assert_eq!(reply.body(), "public");
         }
         assert_eq!(
-            files.respond("/secret", false).unwrap().status(),
+            files.respond("/secret", Fetch::Full).unwrap().status(),
             StatusCode::NOT_FOUND
         );
     }
@@ -301,22 +405,24 @@ mod tests {
         let targets = [(&single, "/"), (&directory, "/file")];
 
         for (files, url) in targets {
-            let get = files.respond(url, false).unwrap();
+            let get = files.respond(url, Fetch::Full).unwrap();
             assert_eq!(get.status(), StatusCode::OK);
             assert_eq!(get.body().len(), BODY_LIMIT);
-            let head = files.respond(url, true).unwrap();
+            let head = files.respond(url, Fetch::Head).unwrap();
             assert_eq!(head.status(), StatusCode::OK);
             assert!(head.body().is_empty());
         }
 
         file.set_len(BODY_LIMIT as u64 + 1).unwrap();
         for (files, url) in targets {
-            let head = files.respond(url, true).unwrap();
+            let head = files.respond(url, Fetch::Head).unwrap();
             assert_eq!(head.status(), StatusCode::PAYLOAD_TOO_LARGE);
             assert!(head.body().is_empty());
-            let get = files.respond(url, false).unwrap();
+            let get = files.respond(url, Fetch::Full).unwrap();
             assert_eq!(get.status(), StatusCode::PAYLOAD_TOO_LARGE);
             assert!(!get.body().is_empty());
+            let partial = files.respond(url, Fetch::Suffix(1)).unwrap();
+            assert_eq!(partial.status(), StatusCode::PAYLOAD_TOO_LARGE);
         }
     }
 
@@ -328,11 +434,11 @@ mod tests {
         file.set_len(BODY_LIMIT as u64 + 2).unwrap();
         let after = file.metadata().unwrap().len();
 
-        let reply = read_file(&mut file, after, path, false).unwrap();
+        let reply = read_file(&mut file, after, path, Fetch::Full).unwrap();
         assert_eq!(reply.status(), StatusCode::PAYLOAD_TOO_LARGE);
         assert_eq!(file.stream_position().unwrap(), 0);
 
-        let reply = read_file(&mut file, before, path, false).unwrap();
+        let reply = read_file(&mut file, before, path, Fetch::Full).unwrap();
         assert_eq!(reply.status(), StatusCode::PAYLOAD_TOO_LARGE);
         assert_eq!(file.stream_position().unwrap(), BODY_LIMIT as u64 + 1);
     }
@@ -345,7 +451,7 @@ mod tests {
         let index = Path::new("index.html");
         std::os::unix::fs::symlink(".env", root.path().join(index)).unwrap();
         let dir = Dir::open_ambient_dir(root.path(), ambient_authority()).unwrap();
-        assert!(serve_entry(&dir, index, false).is_err());
+        assert!(serve_entry(&dir, index, Fetch::Full).is_err());
     }
 
     #[test]
@@ -358,7 +464,7 @@ mod tests {
         fs::write(root.path().join("<&>"), b"").unwrap();
 
         let files = Files::open(root.path()).unwrap();
-        let reply = files.respond("/", false).unwrap();
+        let reply = files.respond("/", Fetch::Full).unwrap();
         let html = std::str::from_utf8(reply.body()).unwrap();
         assert!(html.contains(r#"<li><a href="./plain%2Etxt">plain.txt</a></li>"#));
         assert!(
@@ -374,9 +480,78 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         fs::create_dir(root.path().join("my files")).unwrap();
         let files = Files::open(root.path()).unwrap();
-        let reply = files.respond("/my%20files?tag=a+b&tag=%2F", false).unwrap();
+        let reply = files
+            .respond("/my%20files?tag=a+b&tag=%2F", Fetch::Full)
+            .unwrap();
         assert_eq!(reply.status(), StatusCode::PERMANENT_REDIRECT);
         assert_eq!(reply.headers()[LOCATION], "./my%20files/?tag=a+b&tag=%2F");
+    }
+
+    #[compio::test]
+    async fn file_ranges_seek_on_every_request_and_preserve_full_reads() {
+        let root = tempfile::tempdir().unwrap();
+        let index = root.path().join("index.html");
+        fs::write(&index, b"abcdef").unwrap();
+        let single = Arc::new(Files::open(&index).unwrap());
+        let dir = Arc::new(Files::open(root.path()).unwrap());
+        for (files, path) in [(&single, "/"), (&dir, "/index.html"), (&dir, "/")] {
+            let mut headers = HeaderMap::new();
+            for (range, data, bounds) in [
+                ("bytes=-2", "ef", "4-5"),
+                ("bytes=0-0", "a", "0-0"),
+                ("bytes=2-", "cdef", "2-5"),
+                ("Bytes=1-99", "bcdef", "1-5"),
+                ("bytes=-999999999999999999999", "abcdef", "0-5"),
+            ] {
+                headers.insert(RANGE, HeaderValue::from_static(range));
+                let reply = files.serve(Method::GET, path.into(), &headers).await;
+                assert_eq!(reply.status(), StatusCode::PARTIAL_CONTENT);
+                assert_eq!(reply.headers()[CONTENT_TYPE], "text/html");
+                assert_eq!(reply.headers()[CONTENT_RANGE], format!("bytes {bounds}/6"));
+                assert_eq!(reply.body(), data);
+            }
+            let head = files.serve(Method::HEAD, path.into(), &headers).await;
+            assert_eq!(head.status(), StatusCode::OK);
+            assert!(head.body().is_empty());
+            assert_eq!(head.headers()[ACCEPT_RANGES], "bytes");
+            assert!(!head.headers().contains_key(CONTENT_RANGE));
+            headers.insert(IF_RANGE, HeaderValue::from_static("\"unknown\""));
+            let full = files.serve(Method::GET, path.into(), &headers).await;
+            assert_eq!(full.status(), StatusCode::OK);
+            assert_eq!(full.body(), "abcdef");
+        }
+    }
+
+    #[test]
+    fn distinguish_unsatisfiable_ranges_from_ignored_headers() {
+        let root = tempfile::tempdir().unwrap();
+        fs::write(root.path().join("empty"), b"").unwrap();
+        fs::write(root.path().join("text"), b"abc").unwrap();
+        let dir = Files::open(root.path()).unwrap();
+        let mut headers = HeaderMap::new();
+        for (path, range, len) in [
+            ("/text", "bytes=3-", 3),
+            ("/text", "bytes=-0", 3),
+            ("/empty", "bytes=0-0", 0),
+        ] {
+            headers.insert(RANGE, HeaderValue::from_static(range));
+            let reply = dir.respond(path, Fetch::get(&headers)).unwrap();
+            assert_eq!(reply.status(), StatusCode::RANGE_NOT_SATISFIABLE);
+            assert_eq!(reply.headers()[CONTENT_RANGE], format!("bytes */{len}"));
+            assert!(reply.body().is_empty());
+        }
+        for value in [
+            "items=1-2",
+            "bytes=2-1",
+            "bytes=0-0,2-2",
+            "bytes=+1-",
+            "bytes=-",
+        ] {
+            headers.insert(RANGE, HeaderValue::from_static(value));
+            let reply = dir.respond("/text", Fetch::get(&headers)).unwrap();
+            assert_eq!(reply.status(), StatusCode::OK);
+            assert_eq!(reply.body(), "abc");
+        }
     }
 
     #[compio::test]
@@ -391,7 +566,8 @@ mod tests {
         std::os::unix::fs::symlink(root.path(), public.join("outside")).unwrap();
 
         let files = Arc::new(Files::open(&public).unwrap());
-        let reply = files.serve(Method::GET, "/".into()).await;
+        let headers = HeaderMap::new();
+        let reply = files.serve(Method::GET, "/".into(), &headers).await;
         assert_eq!(reply.body(), "home");
         for path in [
             "/../private",
@@ -401,7 +577,7 @@ mod tests {
             "/outside/private",
             "/missing",
         ] {
-            let reply = files.serve(Method::GET, path.into()).await;
+            let reply = files.serve(Method::GET, path.into(), &headers).await;
             assert_eq!(reply.status(), StatusCode::NOT_FOUND, "{path}");
         }
     }

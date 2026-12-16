@@ -278,7 +278,9 @@ tamesu serve ./report.pdf
 tamesu serve ./public
 ```
 
-A file is available at the tunnel URL. For a directory, Tamesu serves `index.html` if present. Otherwise, it lists the files and subdirectories. It skips names that start with a dot and does not follow symbolic links inside the directory. Each response can contain up to 8 MiB.
+A file is available at the tunnel URL. For a directory, Tamesu serves `index.html` if present. Otherwise, it lists the files and subdirectories. It skips names that start with a dot and does not follow symbolic links inside the directory.
+
+Clients can request a single byte range of a file, for example `Range: bytes=0-1023` for the first KiB. Files and generated directory listings must still fit within 8 MiB, even when requesting a smaller range.
 
 ### Choose a tunnel name
 

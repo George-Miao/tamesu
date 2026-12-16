@@ -195,7 +195,7 @@ async fn forward(target: &Target, call: Call, body: Bytes) -> Result<Message, Er
     let id = call.id;
     let response = match target {
         Target::Http(url) => proxy(url, call, body).await?,
-        Target::Files(files) => files.serve(call.method, call.path).await,
+        Target::Files(files) => files.serve(call.method, call.path, &call.headers).await,
     };
     answer(id, response)
 }
