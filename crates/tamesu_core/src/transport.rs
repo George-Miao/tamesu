@@ -10,7 +10,8 @@ use compio::tls::{MaybeTlsStream, TlsConnector};
 use futures_util::future::{Either, select};
 use http::header::{CONTENT_TYPE, HOST};
 use http::{HeaderValue, Request, Response, StatusCode, Uri};
-use http_body_util::{BodyExt, Full, Limited};
+use http_body_util::{BodyExt, Full, LengthLimitError, Limited};
+use hyper::body::Body;
 use hyper::client::conn::http1;
 use rustls::{ClientConfig, RootCertStore};
 use smol_hyper::rt::FuturesIo;
@@ -55,6 +56,9 @@ pub enum Error {
 
     #[snafu(display("HTTP exchange failed"), context(false))]
     Exchange { source: hyper::Error },
+
+    #[snafu(display("HTTP response body exceeds {BODY_LIMIT} bytes"))]
+    BodyTooLarge,
 
     #[snafu(display("Cannot read the HTTP response body"))]
     ReadBody {
@@ -160,11 +164,15 @@ pub async fn send(target: &Url, mut request: Request<Bytes>) -> Result<Response<
     let exchange = async {
         let response = sender.send_request(request.map(Full::new)).await?;
         let (parts, body) = response.into_parts();
-        let bytes = Limited::new(body, BODY_LIMIT)
-            .collect()
-            .await
-            .context(ReadBodySnafu)?
-            .to_bytes();
+        // HEAD and 304 responses can advertise a Content-Length without a body.
+        ensure!(
+            body.size_hint().lower() <= BODY_LIMIT as u64,
+            BodyTooLargeSnafu
+        );
+        let bytes = match Limited::new(body, BODY_LIMIT).collect().await {
+            Err(error) if error.is::<LengthLimitError>() => return BodyTooLargeSnafu.fail(),
+            result => result.context(ReadBodySnafu)?.to_bytes(),
+        };
         Ok(Response::from_parts(parts, bytes))
     };
     // Drop both futures on timeout. A peer can close after sending the last
