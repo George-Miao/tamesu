@@ -78,9 +78,6 @@ enum Error {
     #[snafu(display("Invalid relay message"))]
     InvalidMessage,
 
-    #[snafu(display("Too many concurrent requests"))]
-    Busy,
-
     #[snafu(display("Relay {operation} timed out"))]
     Timeout {
         operation: &'static str,
@@ -169,23 +166,28 @@ async fn share(relay: &Url, target: &Target, name: Option<&str>) -> Result<(), E
 
     let mut calls = FuturesUnordered::new();
     loop {
-        select! {
+        let reply = select! {
             message = timeout(Duration::from_secs(75), socket.next()).fuse() => {
-                match message.context(TimeoutSnafu { operation: "read" })?.transpose()? {
-                    Some(Message::Binary(bytes)) => {
-                        ensure!(calls.len() < wire::MAX_CALLS, BusySnafu);
-                        let (call, body) = wire::decode(bytes)?;
-                        calls.push(forward(target, call, body));
-                    }
-                    Some(Message::Ping(_) | Message::Pong(_)) => (),
+                let bytes = match message.context(TimeoutSnafu { operation: "read" })?.transpose()? {
+                    Some(Message::Binary(bytes)) => bytes,
+                    Some(Message::Ping(_) | Message::Pong(_)) => continue,
                     None | Some(Message::Close(_)) => return ClosedSnafu.fail(),
                     _ => return InvalidMessageSnafu.fail(),
+                };
+                let (call, body) = wire::decode(bytes)?;
+                if calls.len() < wire::MAX_CALLS {
+                    calls.push(forward(target, call, body));
+                    continue;
                 }
+                // Cancellation can free a relay slot before the target finishes.
+                let response = failure(StatusCode::SERVICE_UNAVAILABLE, "Too many concurrent requests");
+                answer(call.id, response)
             },
-            reply = calls.select_next_some() => {
-                timeout(Duration::from_secs(15), socket.send(reply?)).await.context(TimeoutSnafu { operation: "write" })??;
-            },
-        }
+            reply = calls.select_next_some() => reply,
+        }?;
+        timeout(Duration::from_secs(15), socket.send(reply))
+            .await
+            .context(TimeoutSnafu { operation: "write" })??;
     }
 }
 
@@ -195,6 +197,10 @@ async fn forward(target: &Target, call: Call, body: Bytes) -> Result<Message, Er
         Target::Http(url) => proxy(url, call, body).await?,
         Target::Files(files) => files.serve(call.method, call.path).await,
     };
+    answer(id, response)
+}
+
+fn answer(id: u64, response: Response<Bytes>) -> Result<Message, Error> {
     let (parts, body) = response.into_parts();
     let answer = Answer {
         id,
