@@ -1,4 +1,4 @@
-use bytes::Bytes;
+use bytes::{Buf, BufMut, Bytes};
 use http::header::{CONNECTION, HeaderName};
 use http::{HeaderMap, Method, StatusCode};
 use serde::de::DeserializeOwned;
@@ -57,13 +57,13 @@ pub struct Answer {
 }
 
 /// Encode the head and body. Reject messages that exceed either size limit.
-pub fn encode(head: &impl Serialize, body: &[u8]) -> Result<Bytes, Error> {
+pub fn encode(head: &impl Serialize, body: impl Buf) -> Result<Bytes, Error> {
     let mut bytes = postcard::to_stdvec(head).context(EncodeSnafu)?;
     ensure!(
-        bytes.len() <= HEAD_LIMIT && body.len() <= BODY_LIMIT,
+        bytes.len() <= HEAD_LIMIT && body.remaining() <= BODY_LIMIT,
         TooLargeSnafu
     );
-    bytes.extend_from_slice(body);
+    bytes.put(body);
     Ok(bytes.into())
 }
 
@@ -159,7 +159,7 @@ mod tests {
             headers,
         };
         let payload = b"\0\xff\r\n";
-        let bytes = encode(&answer, payload).unwrap();
+        let bytes = encode(&answer, &payload[..]).unwrap();
         let (received, body) = decode::<Answer>(bytes).unwrap();
         assert_eq!(received.id, 78);
         assert_eq!(received.status, StatusCode::CREATED);

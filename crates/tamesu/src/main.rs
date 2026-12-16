@@ -207,7 +207,7 @@ fn answer(id: u64, response: Response<Bytes>) -> Result<Message, Error> {
         status: parts.status,
         headers: parts.headers,
     };
-    Ok(Message::Binary(wire::encode(&answer, &body)?))
+    Ok(Message::Binary(wire::encode(&answer, body)?))
 }
 
 async fn proxy(target: &Url, mut call: Call, body: Bytes) -> Result<Response<Bytes>, Error> {

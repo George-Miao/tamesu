@@ -88,12 +88,12 @@ pub(super) async fn request(req: Request, path: String, id: u64) -> Result<Messa
     )
     .await
     {
-        Ok(Ok(body)) => body.to_bytes(),
+        Ok(Ok(body)) => body.aggregate(),
         Ok(Err(error)) if error.is::<LengthLimitError>() => return Err(payload_too_large()),
         Ok(Err(_)) => return Err(text(StatusCode::BAD_REQUEST, "Invalid HTTP body")),
         Err(_) => return Err(text(StatusCode::REQUEST_TIMEOUT, "Upload timed out")),
     };
-    match wire::encode(&call, &body) {
+    match wire::encode(&call, body) {
         Ok(bytes) => Ok(Message::Binary(bytes)),
         Err(wire::Error::TooLarge) => Err(text(
             StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE,
@@ -155,6 +155,42 @@ mod tests {
             .inspect_frame(|_| panic!("oversized body was polled"));
         let req = Request::new(Body::new(body));
         let reply = request(req, "/".into(), 1).await.unwrap_err();
+        assert_eq!(reply.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    }
+
+    #[compio::test]
+    async fn forward_fragmented_uploads_up_to_the_body_limit() {
+        let blocks = [
+            Bytes::from_static(&[0; 8192]),
+            Bytes::from_static(&[0xff; 8192]),
+        ];
+        let upload = |extra: Option<Bytes>| {
+            let chunks = blocks
+                .clone()
+                .into_iter()
+                .cycle()
+                .take(BODY_LIMIT / 8192)
+                .chain(extra)
+                .map(Ok::<_, std::io::Error>);
+            Request::post("/demo/upload")
+                .body(Body::from_stream(futures_util::stream::iter(chunks)))
+                .unwrap()
+        };
+        let message = request(upload(None), "/upload".into(), 7).await.unwrap();
+        let Message::Binary(bytes) = message else {
+            panic!("expected a tunnel frame");
+        };
+        let (call, body) = wire::decode::<Call>(bytes).unwrap();
+        assert_eq!(call.id, 7);
+        assert_eq!(call.path, "/upload");
+        assert_eq!(body.len(), BODY_LIMIT);
+        assert!(
+            body.chunks(8192)
+                .eq(blocks.iter().cycle().take(BODY_LIMIT / 8192))
+        );
+
+        let too_large = upload(Some(Bytes::from_static(b"x")));
+        let reply = request(too_large, "/upload".into(), 8).await.unwrap_err();
         assert_eq!(reply.status(), StatusCode::PAYLOAD_TOO_LARGE);
     }
 
