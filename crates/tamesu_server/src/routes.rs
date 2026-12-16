@@ -11,7 +11,7 @@ use bytes::Bytes;
 use compio::time::{sleep_until, timeout};
 use cyper_axum::ws::{Message, WebSocket};
 use futures_channel::oneshot;
-use futures_util::{FutureExt, select};
+use futures_util::{FutureExt, select, select_biased};
 use http::StatusCode;
 use http::header::{CONTENT_TYPE, HeaderValue};
 use serde::Serialize;
@@ -214,20 +214,26 @@ impl Tunnel {
     }
 
     async fn visit(&self, req: Request, path: String) -> Reply {
-        let Some((pending, rx)) = self.reserve() else {
+        let Some((pending, mut rx)) = self.reserve() else {
             return text(StatusCode::SERVICE_UNAVAILABLE, "Tunnel busy");
         };
         let id = pending.id;
-        let message = match visitor::request(req, path, id).await {
-            Ok(message) => message,
-            Err(response) => return response,
+        let closed = || text(StatusCode::BAD_GATEWAY, "Tunnel closed");
+        let message = select_biased! {
+            result = visitor::request(req, path, id).fuse() => match result {
+                Ok(message) => message,
+                Err(response) => return response,
+            },
+            // A canceled oneshot reports itself terminated before yielding its
+            // error. Fuse the borrow so select still observes the disconnect.
+            _ = (&mut rx).fuse() => return closed(),
         };
         if self.out.try_send((id, message)).is_err() {
             return text(StatusCode::BAD_GATEWAY, "Tunnel unavailable");
         }
         match timeout(Duration::from_secs(35), rx).await {
             Ok(Ok(response)) => response,
-            Ok(Err(_)) => text(StatusCode::BAD_GATEWAY, "Tunnel closed"),
+            Ok(Err(_)) => closed(),
             Err(_) => text(StatusCode::GATEWAY_TIMEOUT, "Tunnel timed out"),
         }
     }
@@ -320,6 +326,22 @@ mod tests {
         assert_eq!(after["history"][0]["label"], tunnel.record.label.as_ref());
         assert_eq!(after["history"][0]["views"], 1);
         assert!(after["history"][0]["ended"].is_number());
+    }
+
+    #[compio::test]
+    async fn disconnect_interrupts_an_unfinished_upload() {
+        let routes = Rc::new(Routes::new("https://relay.test".to_owned()));
+        let registration = routes.register("alice".into(), Some("preview")).unwrap();
+        let body = futures_util::stream::pending::<Result<Bytes, std::io::Error>>();
+        let request = Request::post("/preview/upload")
+            .body(axum::body::Body::from_stream(body))
+            .unwrap();
+        let mut visit = std::pin::pin!(routes.visit(request));
+        assert!(futures_util::poll!(&mut visit).is_pending());
+
+        drop(registration);
+        let response = visit.now_or_never().expect("still waiting for body");
+        assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
     }
 
     #[compio::test]
