@@ -236,22 +236,34 @@ fn listing(dir: &Dir, head: bool) -> io::Result<Response<Bytes>> {
             continue;
         }
         let href = utf8_percent_encode(&name, NON_ALPHANUMERIC);
-        let label = name
-            .replace('&', "&amp;")
-            .replace('<', "&lt;")
-            .replace('>', "&gt;");
         let suffix = if kind.is_dir() { "/" } else { "" };
-        write!(
-            html,
-            "<li><a href=\"./{href}{suffix}\">{label}{suffix}</a></li>"
-        )
-        .expect("Writing to a string cannot fail");
+        write!(html, "<li><a href=\"./{href}{suffix}\">").expect("Writing to a string cannot fail");
+        push_label(&mut html, &name);
+        html.push_str(suffix);
+        html.push_str("</a></li>");
         if html.len() + 5 > BODY_LIMIT {
             return Ok(too_large(head));
         }
     }
     html.push_str("</ul>");
     Ok(content(HTML, html))
+}
+
+fn push_label(html: &mut String, name: &str) {
+    let mut start = 0;
+    for (i, byte) in name.bytes().enumerate() {
+        let entity = match byte {
+            b'&' => "&amp;",
+            b'<' => "&lt;",
+            b'>' => "&gt;",
+            _ => continue,
+        };
+        // Only ASCII matches, so both sides are UTF-8 boundaries.
+        html.push_str(&name[start..i]);
+        html.push_str(entity);
+        start = i + 1;
+    }
+    html.push_str(&name[start..]);
 }
 
 #[cfg(test)]
@@ -334,6 +346,27 @@ mod tests {
         std::os::unix::fs::symlink(".env", root.path().join(index)).unwrap();
         let dir = Dir::open_ambient_dir(root.path(), ambient_authority()).unwrap();
         assert!(serve_entry(&dir, index, false).is_err());
+    }
+
+    #[test]
+    fn directory_listing_escapes_labels_separately_from_links() {
+        let root = tempfile::tempdir().unwrap();
+        fs::write(root.path().join("plain.txt"), b"").unwrap();
+        fs::write(root.path().join("雪&amp;山"), b"").unwrap();
+        fs::create_dir(root.path().join("a&b")).unwrap();
+        #[cfg(unix)]
+        fs::write(root.path().join("<&>"), b"").unwrap();
+
+        let files = Files::open(root.path()).unwrap();
+        let reply = files.respond("/", false).unwrap();
+        let html = std::str::from_utf8(reply.body()).unwrap();
+        assert!(html.contains(r#"<li><a href="./plain%2Etxt">plain.txt</a></li>"#));
+        assert!(
+            html.contains(r#"<li><a href="./%E9%9B%AA%26amp%3B%E5%B1%B1">雪&amp;amp;山</a></li>"#)
+        );
+        assert!(html.contains(r#"<li><a href="./a%26b/">a&amp;b/</a></li>"#));
+        #[cfg(unix)]
+        assert!(html.contains(r#"<li><a href="./%3C%26%3E">&lt;&amp;&gt;</a></li>"#));
     }
 
     #[test]
