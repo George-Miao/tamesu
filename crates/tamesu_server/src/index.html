@@ -125,6 +125,10 @@
     tr + tr, tbody { border-top: 1px solid #ebeff2; }
     td:first-child { font: 600 14px var(--mono); overflow-wrap: anywhere; width: 31%; }
     #active td:first-child::before { margin-right: 10px; }
+    #active button { font: 600 13px/1.5 system-ui, sans-serif; padding: 4px 8px; }
+    #active button[aria-disabled="true"] { cursor: not-allowed; color: var(--muted); }
+    #manual:not([hidden]) { display: block; padding: 0 16px 16px; font-size: 14px; }
+    #manual input { width: 100%; font: 16px/1.5 var(--mono); }
     time span { display: inline-block; color: var(--ink); }
     @media (max-width: 1040px) {
       dt .icon { display: none; }
@@ -152,6 +156,7 @@
       th, td, td:first-child { font-size: 12px; padding: 12px 0 12px 6px; }
       th:first-child, td:first-child { padding-left: 12px; width: 27%; }
       th:last-child, td:last-child { padding-right: 12px; }
+      #active button { display: block; margin: 4px 0 0; }
       time span { display: block; }
     }
     @media (max-width: 420px) {
@@ -247,6 +252,9 @@
         <thead><tr><th>Tunnel ID</th><th>Started</th><th>Views</th></tr></thead>
         <tbody></tbody>
       </table>
+      <label id="manual" hidden>Copy the URL manually:
+        <input id="url" readonly>
+      </label>
     </section>
     <section id="history" hidden>
       <h2 id="history-title">
@@ -282,6 +290,50 @@
     const status = document.querySelector('.status');
     const notice = byId('notice');
     let snapshot;
+    let closed = 0;
+    let copy;
+
+    function clearCopy(restoreFocus = false) {
+      if (!copy) return;
+      const input = byId('url');
+      if (restoreFocus && document.activeElement === input && copy.button.isConnected) {
+        copy.button.focus({ preventScroll: true });
+      }
+      copy.result.textContent = '';
+      copy = undefined;
+      byId('manual').hidden = true;
+      input.value = '';
+    }
+
+    function enableCopy(enabled) {
+      for (const button of document.querySelectorAll('#active button')) {
+        button.setAttribute('aria-disabled', !enabled);
+      }
+      if (!enabled) clearCopy(true);
+    }
+
+    async function copyUrl(button, result, label) {
+      if (button.getAttribute('aria-disabled') === 'true') return;
+      clearCopy();
+      const request = { button, result };
+      copy = request;
+      const focus = document.activeElement;
+      const url = `${location.origin}/${label}/`;
+      try {
+        await navigator.clipboard.writeText(url);
+        if (copy === request) result.textContent = ' Copied';
+      } catch {
+        if (copy !== request) return;
+        result.textContent = ' Copy manually below.';
+        const input = byId('url');
+        input.value = url;
+        byId('manual').hidden = false;
+        if (document.activeElement === focus) {
+          input.focus();
+          input.select();
+        }
+      }
+    }
 
     function timestamp(seconds) {
       const date = new Date(seconds * 1000);
@@ -294,18 +346,76 @@
       return time;
     }
 
-    function tunnels(id, entries) {
+    const rowId = entry => `tunnel-${entry.label}-${entry.started}`;
+
+    function activeRows(body, history, delta) {
+      // A name can be reused within one second. Retire newly closed rows before matching IDs.
+      const rows = new Map();
+      if (delta < 0) {
+        body.replaceChildren();
+      } else {
+        const known = Math.min(delta, history.length);
+        for (let i = 0; i < known; i++) byId(rowId(history[i]))?.remove();
+        for (const row of body.rows) rows.set(row.id, row);
+      }
+      return rows;
+    }
+
+    function placeRow(body, row, index) {
+      const next = body.rows[index];
+      if (row === next) return;
+      // Truncated history can hide a reuse. Move other rows past a focused one, never detach it.
+      if (row.contains(document.activeElement)) {
+        const after = row.nextSibling;
+        while (body.rows[index] !== row) body.insertBefore(body.rows[index], after);
+      } else {
+        body.insertBefore(row, next);
+      }
+    }
+
+    function tunnels(id, stats) {
+      const entries = stats[id];
       const section = byId(id);
       const table = section.querySelector('table');
-      const body = document.createElement('tbody');
-      for (const entry of entries) {
-        const row = body.insertRow();
-        row.insertCell().textContent = entry.label;
+      const active = id === 'active';
+      const body = active ? table.tBodies[0] : document.createElement('tbody');
+      const delta = active ? stats.total - entries.length - closed : 0;
+      const rows = active ? activeRows(body, stats.history, delta) : null;
+
+      for (const [index, entry] of entries.entries()) {
+        const key = active && rowId(entry);
+        const existing = rows?.get(key);
+        const views = count.format(entry.views);
+        if (existing) {
+          rows.delete(key);
+          placeRow(body, existing, index);
+          existing.lastElementChild.textContent = views;
+          continue;
+        }
+        const row = body.insertRow(index);
+        const cell = row.insertCell();
+        cell.textContent = entry.label;
+        if (active) {
+          row.id = key;
+          const button = document.createElement('button');
+          const result = document.createElement('output');
+          button.type = 'button';
+          button.textContent = 'Copy URL';
+          button.setAttribute('aria-label', `Copy URL for ${entry.label}`);
+          button.addEventListener('click', () => copyUrl(button, result, entry.label));
+          cell.append(button, result);
+        }
         row.insertCell().append(timestamp(entry.started));
-        if (id === 'history') row.insertCell().append(timestamp(entry.ended));
-        row.insertCell().textContent = count.format(entry.views);
+        if (!active) row.insertCell().append(timestamp(entry.ended));
+        row.insertCell().textContent = views;
       }
-      table.tBodies[0].replaceWith(body);
+      if (active) {
+        closed += delta;
+        for (const row of rows.values()) row.remove();
+        if (delta > stats.history.length || (copy && !copy.button.isConnected)) clearCopy(true);
+      } else {
+        table.tBodies[0].replaceWith(body);
+      }
       table.hidden = entries.length === 0;
       table.previousElementSibling.hidden = !table.hidden;
       section.hidden = false;
@@ -313,6 +423,7 @@
 
     function signedOut() {
       clearInterval(timer);
+      clearCopy();
       snapshot = undefined;
       status.remove();
       const link = document.createElement('a');
@@ -332,14 +443,15 @@
         const text = await response.text();
         if (text !== snapshot) {
           const stats = JSON.parse(text);
-          tunnels('active', stats.active);
-          tunnels('history', stats.history);
+          tunnels('active', stats);
+          tunnels('history', stats);
           byId('live').textContent = count.format(stats.active.length);
           byId('total').textContent = count.format(stats.total);
           byId('views').textContent = count.format(stats.views);
           snapshot = text;
         }
         if (notice.hidden === false) {
+          enableCopy(true);
           status.className = 'status online';
           byId('connection').textContent = 'Connected';
           notice.hidden = true;
@@ -347,6 +459,7 @@
         byId('updated').textContent = 'Updated ' + clock.format(Date.now());
       } catch {
         if (status.classList.contains('offline')) return;
+        enableCopy(false);
         status.className = 'status offline';
         byId('connection').textContent = 'Disconnected';
         notice.className = 'error';
